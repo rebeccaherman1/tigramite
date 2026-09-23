@@ -5,12 +5,15 @@
 # License: GNU General Public License v3.0
 
 import numpy as np
+import warnings
 
 from scipy.stats import chi2, normaltest
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn import metrics
+from sklearn.dummy import DummyClassifier
 
-from .independence_tests_base import CondIndTest
+import tigramite
+from tigramite.independence_tests.independence_tests_base import CondIndTest
 
 
 class RegressionCI(CondIndTest):
@@ -89,7 +92,7 @@ class RegressionCI(CondIndTest):
         
         if dataframe.data_type is None:
             raise ValueError("data_type cannot be None for RegressionCI.")
-        dataframe._check_mask(dataframe.data_type, check_data_type=True)
+        dataframe._check_mask(dataframe.data_type)
 
     def get_dependence_measure(self, array, xyz, data_type):
         """Returns test statistic.
@@ -145,13 +148,21 @@ class RegressionCI(CondIndTest):
 
             # 1-hot-encode all categorical columns
             X = do_componentwise_one_hot_encoding(X, var_type=var_type)
-            y = np.ravel(y)
-            # do logistic regression
-            model = LogisticRegression(solver='lbfgs')
-            model.fit(X, y)
-            deviance = 2*metrics.log_loss(y, model.predict_proba(X), normalize=False)
+            y = np.ravel(y).astype('int')
+            # do logistic regression, if y only contains one class, return zero.
+            if len(np.unique(y)) < 2:
+                model = DummyClassifier(strategy="constant", constant=y[0])
+                model.fit(X, y)
+                deviance = 0.
+                warnings.warn("Constant array detected, CI test ill-defined!")
+            else:
+                model = LogisticRegression(solver='newton-cholesky')   # was 'lbfgs' before
+                model.fit(X, y)
+                deviance = 2 * metrics.log_loss(y, model.predict_proba(X), normalize=False)
+            
             # dofs: +2 for intercept (+1) (not too important, cancels out later anyway)
             dof = model.n_features_in_ + 1
+            
             return deviance, dof
 
         def calc_deviance_linear(X, y, var_type):
@@ -163,6 +174,8 @@ class RegressionCI(CondIndTest):
             # 1-hot-encode all categorical columns
             X = do_componentwise_one_hot_encoding(X, var_type = var_type)
             y = np.ravel(y)
+            if y.std() == 0.: 
+                warnings.warn("Constant array detected, CI test ill-defined!")
             # do linear regression
             model = LinearRegression()
             model.fit(X, y)
@@ -285,6 +298,15 @@ class RegressionCI(CondIndTest):
 
 if __name__ == '__main__':
     
+
+    import pandas as pd
+    import numpy as np
+    import matplotlib.pyplot as plt
+    from tigramite.pcmci import PCMCI
+    # from tigramite.independence_tests.regressionCI import RegressionCI
+    import tigramite.plotting as tp
+    import tigramite.data_processing as pp
+
     import tigramite
     from tigramite.data_processing import DataFrame
     import tigramite.data_processing as pp
@@ -299,8 +321,8 @@ if __name__ == '__main__':
     reals = 100
     rate = np.zeros(reals)
 
-    x_example = "continuous"
-    y_example = "continuous"
+    x_example = "discrete"
+    y_example = "discrete"
     dimz = 1
     # z_example = ["discrete", "continuous"]
     z_example = ["continuous"] #, "discrete"]
@@ -378,3 +400,4 @@ if __name__ == '__main__':
     print((rate <= 0.05).mean())
 
 
+# dummy

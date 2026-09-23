@@ -5,12 +5,12 @@
 # License: GNU General Public License v3.0
 
 from __future__ import print_function
-from scipy import special, spatial
+from scipy import special, spatial, stats
 import numpy as np
-from .independence_tests_base import CondIndTest
 from numba import jit
 import warnings
 
+from tigramite.independence_tests.independence_tests_base import CondIndTest
 
 class CMIknn(CondIndTest):
     r"""Conditional mutual information test based on nearest-neighbor estimator.
@@ -82,6 +82,25 @@ class CMIknn(CondIndTest):
         Number of workers to use for parallel processing. If -1 is given
         all processors are used. Default: -1.
 
+    null_fit : {None, 'normal', 'gamma'}, optional (default: None)
+        If None, the empirical surrogate distribution is used to compute
+        the p-value (default behavior). If 'normal' or 'gamma', a parametric
+        distribution is fit to the null samples:
+
+            * 'normal': Fit a Gaussian N(μ, σ²) to the null distribution.
+            * 'gamma' : Fit a three-parameter Gamma(a, loc, scale).
+
+        This can reduce the number of required surrogate samples for
+        significance testing, but may lead to miscalibrated p-values if
+        the parametric family is a poor fit.
+
+    permute : {'Y', 'X'}, optional (default: 'Y')
+        Which variable to permute in the restricted shuffle test. 
+        - 'Y': shuffle Y within Z-neighborhoods (default). This is often
+          preferable when Z is chosen as (approximate) parents of Y.
+        - 'X': shuffle X within Z-neighborhoods. (This is the version
+          mentioned in the AISTATS paper J. Runge (2018).)
+
     model_selection_folds : int (optional, default = 3)
         Number of folds in cross-validation used in model selection.
 
@@ -106,6 +125,8 @@ class CMIknn(CondIndTest):
                  transform='ranks',
                  workers=-1,
                  model_selection_folds=3,
+                 null_fit=None,
+                 permute='Y',
                  **kwargs):
         # Set the member variables
         self.knn = knn
@@ -116,6 +137,8 @@ class CMIknn(CondIndTest):
         self.residual_based = False
         self.recycle_residuals = False
         self.workers = workers
+        self.null_fit = null_fit
+        self.permute = permute
         self.model_selection_folds = model_selection_folds
         # Call the parent constructor
         CondIndTest.__init__(self, significance=significance, **kwargs)
@@ -126,7 +149,10 @@ class CMIknn(CondIndTest):
             else:
                 print("knn = %s" % self.knn)
             print("shuffle_neighbors = %d\n" % self.shuffle_neighbors)
-
+            print(f"Restricted shuffle permutes: {self.permute}")
+            if self.null_fit is not None:
+                print("Using parametric null fit:", self.null_fit)
+            
     @jit(forceobj=True)
     def _get_nearest_neighbors(self, array, xyz, knn):
         """Returns nearest neighbors according to Frenzel and Pompe (2007).
@@ -185,12 +211,16 @@ class CMIknn(CondIndTest):
             array = array.argsort(axis=1).argsort(axis=1).astype(np.float64)
 
         array = array.T
+
+        # Compute distance to k-th nearest neighbor, excluding points itself, hence k=[knn+1]
         tree_xyz = spatial.cKDTree(array)
         epsarray = tree_xyz.query(array, k=[knn+1], p=np.inf,
-                                  eps=0., workers=self.workers)[0][:, 0].astype(np.float64)
+                                  workers=self.workers)[0][:, 0].astype(np.float64)
+        # print("epsarray", epsarray)
 
-        # To search neighbors < eps
-        epsarray = np.multiply(epsarray, 0.99999)
+        # To search neighbors < eps instead of <= eps, we need to reduce eps by a bit
+        epsarray = np.multiply(epsarray, 0.999999999)
+        # print("epsarray", epsarray)
 
         # Subsample indices
         x_indices = np.where(xyz == 0)[0]
@@ -200,20 +230,25 @@ class CMIknn(CondIndTest):
         # Find nearest neighbors in subspaces
         xz = array[:, np.concatenate((x_indices, z_indices))]
         tree_xz = spatial.cKDTree(xz)
-        k_xz = tree_xz.query_ball_point(xz, r=epsarray, eps=0., p=np.inf, workers=self.workers, return_length=True)
+        k_xz = tree_xz.query_ball_point(xz, r=epsarray, p=np.inf, workers=self.workers, return_length=True)
 
         yz = array[:, np.concatenate((y_indices, z_indices))]
         tree_yz = spatial.cKDTree(yz)
-        k_yz = tree_yz.query_ball_point(yz, r=epsarray, eps=0., p=np.inf, workers=self.workers, return_length=True)
+        k_yz = tree_yz.query_ball_point(yz, r=epsarray, p=np.inf, workers=self.workers, return_length=True)
 
         if len(z_indices) > 0:
             z = array[:, z_indices]
             tree_z = spatial.cKDTree(z)
-            k_z = tree_z.query_ball_point(z, r=epsarray, eps=0., p=np.inf, workers=self.workers, return_length=True)
+            k_z = tree_z.query_ball_point(z, r=epsarray, p=np.inf, workers=self.workers, return_length=True)
         else:
             # Number of neighbors is T when z is empty.
             k_z = np.full(T, T, dtype=np.float64)
 
+
+        # print("knn", knn)
+        # print("k_xz", k_xz)
+        # print("k_yz", k_yz)
+        # print("k_z", k_z)
         return k_xz, k_yz, k_z
 
     def get_dependence_measure(self, array, xyz, data_type=None):
@@ -260,9 +295,10 @@ class CMIknn(CondIndTest):
         For non-empty Z, overwrites get_shuffle_significance from the parent
         class  which is a block shuffle test, which does not preserve
         dependencies of X and Y with Z. Here the parameter shuffle_neighbors is
-        used to permute only those values :math:`x_i` and :math:`x_j` for which
-        :math:`z_j` is among the nearest niehgbors of :math:`z_i`. If Z is
-        empty, the block-shuffle test is used.
+        used to permute only those values :math:`y_i` and :math:`y_j` for which
+        :math:`z_j` is among the nearest neighbors of :math:`z_i`. If Z is
+        empty, the block-shuffle test is used. In the paper X is permuted, but 
+        permuting Y is preferable when Z is chosen as (approximate) parents of Y.
 
         Parameters
         ----------
@@ -291,6 +327,7 @@ class CMIknn(CondIndTest):
 
         # max_neighbors = max(1, int(max_neighbor_ratio*T))
         x_indices = np.where(xyz == 0)[0]
+        y_indices = np.where(xyz == 1)[0]
         z_indices = np.where(xyz == 2)[0]
 
         if len(z_indices) > 0 and self.shuffle_neighbors < T:
@@ -300,7 +337,31 @@ class CMIknn(CondIndTest):
                       self.shuffle_neighbors, self.sig_samples))
 
             # Get nearest neighbors around each sample point in Z
-            z_array = array[z_indices, :].T.copy()
+            z_array = array[z_indices, :].copy()
+            dim_z = len(z_indices)
+
+            if self.transform == 'standardize':
+                # Standardize
+                z_array = z_array.astype(np.float64)
+                z_array -= z_array.mean(axis=1).reshape(dim_z, 1)
+                std = z_array.std(axis=1)
+                for i in range(dim_z):
+                    if std[i] != 0.:
+                        z_array[i] /= std[i]
+                # array /= array.std(axis=1).reshape(dim, 1)
+                # FIXME: If the time series is constant, return nan rather than
+                # raising Exception
+                if np.any(std == 0.) and self.verbosity > 0:
+                    warnings.warn("Possibly constant array!")
+                    # raise ValueError("nans after standardizing, "
+                    #                  "possibly constant array!")
+            elif self.transform == 'uniform':
+                z_array = self._trafo2uniform(z_array)
+            elif self.transform == 'ranks':
+                z_array = z_array.argsort(axis=1).argsort(axis=1).astype(np.float64)
+
+            z_array = z_array.T
+
             tree_xyz = spatial.cKDTree(z_array)
             neighbors = tree_xyz.query(z_array,
                                        k=self.shuffle_neighbors,
@@ -328,8 +389,15 @@ class CMIknn(CondIndTest):
                         order=order)
 
                 array_shuffled = np.copy(array)
-                for i in x_indices:
-                    array_shuffled[i] = array[i, restricted_permutation]
+                if self.permute == 'X':
+                    for i in x_indices:
+                        array_shuffled[i] = array[i, restricted_permutation]
+                else:  # permute Y
+                    for i in y_indices:
+                        array_shuffled[i] = array[i, restricted_permutation]
+                # array_shuffled = np.copy(array)
+                # for i in x_indices:
+                #     array_shuffled[i] = array[i, restricted_permutation]
 
                 null_dist[sam] = self.get_dependence_measure(array_shuffled,
                                                              xyz)
@@ -342,7 +410,19 @@ class CMIknn(CondIndTest):
                                            sig_blocklength=self.sig_blocklength,
                                            verbosity=self.verbosity)
 
-        pval = (null_dist >= value).mean()
+        if self.null_fit == 'normal':
+            mu, sigma = stats.norm.fit(null_dist)
+            pval = 1.0 - stats.norm.cdf(value, loc=mu, scale=sigma)
+        elif self.null_fit == 'gamma':
+            try:
+                a, loc, scale = stats.gamma.fit(null_dist)
+                pval = 1.0 - stats.gamma.cdf(value, a, loc=loc, scale=scale)
+            except Exception as e:
+                warnings.warn(f"Gamma fit failed, falling back to empirical: {e}")
+                pval = float(np.sum(null_dist >= value) + 1) / (self.sig_samples + 1)
+        else:
+            # fallback: empirical Monte Carlo
+            pval = float(np.sum(null_dist >= value) + 1) / (self.sig_samples + 1)        
 
         if return_null_dist:
             # Sort
@@ -537,42 +617,49 @@ if __name__ == '__main__':
     import tigramite
     from tigramite.data_processing import DataFrame
     import tigramite.data_processing as pp
+    import tigramite.toymodels.structural_causal_processes as toys
     import numpy as np
 
-    random_state = np.random.default_rng(seed=42)
-    cmi = CMIknn(mask_type=None,
-                   significance='fixed_thres',
-                   sig_samples=100,
-                   sig_blocklength=1,
-                   transform='none',
-                   knn=0.1,
-                   verbosity=0)
+    seed = 42
 
-    T = 1000
-    dimz = 1
+    random_state = np.random.default_rng(seed=seed)
+    def lin_f(x): return x
 
-    # # Continuous data
-    # z = random_state.standard_normal((T, dimz))
-    # x = (1.*z[:,0] + random_state.standard_normal(T)).reshape(T, 1)
-    # y = (1.*z[:,0] + random_state.standard_normal(T)).reshape(T, 1)
+    T = 200
+    auto = 0.
+    links = {0:[((0, -1), auto, lin_f)],
+             1:[((1, -1), auto, lin_f)]
+                }
+    knn = 10
+    maxlag = 1
+    cmi = CMIknn(seed=seed, knn=knn, 
+        sig_samples=50, 
+        null_fit='gamma',
+        permute='X',
+        )
 
-    # print('X _|_ Y')
-    # print(cmi.run_test_raw(x, y, z=None))
-    # print('X _|_ Y | Z')
-    # print(cmi.run_test_raw(x, y, z=z))
+    realizations = 100
+    realizations_data = toys.structural_causal_process_ensemble(realizations=realizations,
+        ensemble_seed=seed, 
+        links=links, T=T, noises=None, 
+                        intervention=None, intervention_type='hard',
+                        transient_fraction=0.2)
 
-    # Continuous data
-    z = random_state.standard_normal((T, dimz))
-    x = random_state.standard_normal(T).reshape(T, 1)
-    y = (0.*z[:,0] + 1.*x[:,0] + random_state.standard_normal(T)).reshape(T, 1)
+    rate = np.zeros(realizations)
+    for r in range(realizations):
+        data = realizations_data[0][r]
 
-    data = np.hstack((x, y, z))
-    data[:,0] = 0.5
-    print (data.shape)
-    # dataframe = DataFrame(data=data)
-    # cmi.set_dataframe(dataframe)
-    # print(cmi.run_test(X=[(0, 0)], Y=[(1, 0)], alpha_or_thres=0.5  ))
-    # print(cmi.get_model_selection_criterion(j=1, parents=[], tau_max=0))
-    # print(cmi.get_model_selection_criterion(j=1, parents=[(0, 0)], tau_max=0))
-    # print(cmi.get_model_selection_criterion(j=1, parents=[(0, 0), (2, 0)], tau_max=0))
-    print(cmi.get_dependence_measure_raw(x=x,y=y,z=z))
+        cmi.set_dataframe(dataframe = DataFrame(data=data))
+        val, pval = cmi.run_test(
+                        X = [(0, -lag) for lag in range(1, maxlag+1)], 
+                        Y = [(1, 0)],
+                        Z = [(1, -lag) for lag in range(1, maxlag+1)])
+        rate[r] = pval
+
+    print((rate <= 0.05).mean())
+
+
+
+
+
+

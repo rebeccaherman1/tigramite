@@ -96,6 +96,25 @@ class CausalEffects(Graphs):
         if hidden_variables is None:
             hidden_variables = []
 
+        # 
+        # Checks regarding graph type
+        #
+        supported_graphs = ['dag', 
+                            'admg',
+                            'tsg_dag',
+                            'tsg_admg',
+                            'stationary_dag',
+                            'stationary_admg',
+
+                            # 'mag',
+                            # 'tsg_mag',
+                            # 'stationary_mag',
+                            # 'pag',
+                            # 'tsg_pag',
+                            # 'stationary_pag',
+                            ]
+        if graph_type not in supported_graphs:
+            raise ValueError("Only graph types %s supported!" %supported_graphs)
 
         # Determine tau_max
         if graph_type in ['dag', 'admg']: 
@@ -116,6 +135,8 @@ class CausalEffects(Graphs):
             for varlag in self.X.union(self.Y).union(self.S):
                 maxlag_XYS = max(maxlag_XYS, abs(varlag[1]))
             self.tau_max = maxlag_XYS + statgraph_tau_max
+        else:
+            raise ValueError("graph_type invalid.")
 
         self.hidden_variables = set(hidden_variables)
         if len(self.hidden_variables.intersection(self.X.union(self.Y).union(self.S))) > 0:

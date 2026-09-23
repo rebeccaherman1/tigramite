@@ -475,12 +475,14 @@ class Models():
         # Now iterate through interventions (and potentially S)
         # enumerate will iterate through ROWs -- ok when (n interventions, n variables)
         for index, dox_vals in enumerate(intervention_data):
+            
             # Construct XZS-array. 
             predictor_array = stack_conditions_if_used(
                 stack_z_if_nontrivial(
                     add_x_if_soft(
                         reshape_for_obs(dox_vals, Transformed_lenX))),
                 index)
+            
             predicted_vals = self.fit_results['model'].predict(
                                                     X=predictor_array, **pred_params)
 
@@ -498,7 +500,12 @@ class Models():
                 a_conditional_model.fit(X=s_array, y=reshape_pred_if_needed(predicted_vals_here))
                 self.fit_results['conditional_model'] = a_conditional_model
 
-                predicted_vals = a_conditional_model.predict(X=conditions_data[index].reshape(1, -1), **pred_params) #will return only one value. #the reshape is necessary to turn it into a 2d array. picked the option for only one sample.
+                predicted_vals = a_conditional_model.predict(
+                    X=conditions_data[index].reshape(1, -1), **pred_params) 
+                    #will return only one value. 
+                    #the reshape is necessary to turn it into a 2d array. picked the option for only one sample.
+                    #Jakob's current version:
+                    #X=conditions_data[index].reshape(1, self.lenS), **pred_params)   # was conditions_data before
 
             if transform_interventions_and_prediction:
                 predicted_vals = transform_func(fitted_data_transform, Y_in, 

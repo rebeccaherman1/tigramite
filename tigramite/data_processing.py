@@ -141,9 +141,8 @@ class DataFrame():
         optional (default:None)
         Determines the time steps --- relative to the shared time axis as
         defined by the optional time_offset argument (see below) --- that are
-        used to create samples for conditional independence testing.
-        Set to [0, 1, ..., T_max-1] if None is passed, where T_max is
-        self.largest_time_step, see below.
+        used to create samples. Set to [0, 1, ..., T_max-1] if None is passed, 
+        where T_max is self.largest_time_step, see below.
         All values smaller than 0 and bigger than T_max-1 will be ignored.
         At least one value must be in [0, 1, ..., T_max-1].
     time_offsets : None or dict, optional (default: None)
@@ -455,7 +454,7 @@ class DataFrame():
             
         self.data_type = None
         if data_type is not None:
-            self.data_type = self._check_mask(mask = data_type, check_data_type=True)
+            self.data_type = self._check_mask(mask = data_type)
 
         # Check and prepare the time offsets
         self._check_and_set_time_offsets(time_offsets)
@@ -499,11 +498,12 @@ class DataFrame():
         else:
             return d
 
-    def _check_mask(self, mask, check_data_type=False):
-        """Checks that the mask is:
-            * The same shape as the data
-            * Is an numpy ndarray (or subtype)
-            * Does not contain any NaN entries
+    def _check_mask(self, mask):
+        """Checks that the mask and data_type arrays:
+            * have same shape as the data
+            * are an numpy ndarray (or subtype)
+            * do not contain any NaN entries
+            * contain only 0 and 1
 
         """
         # Check that there is a mask if required
@@ -521,20 +521,20 @@ class DataFrame():
                         _use_mask_dict = {i: _use_mask[i, :, :] for i in range(self.M)}
                     else:
                         raise ValueError("Shape mismatch: {} datasets "\
-                            " in 'data' but {} in 'mask', must be "\
+                            " in data but {} in (type) mask, must be "\
                             "identical.".format(self.M, _use_mask.shape[0]))
 
                 else:
-                    raise TypeError("'data' given as 3d np.ndarray. "\
-                        "'mask' is np.ndarray of shape {}, must be of "\
+                    raise TypeError("data given as 3d np.ndarray. "\
+                        "(type) mask is np.ndarray of shape {}, must be of "\
                         "shape (M, T, N).".format(_use_mask.shape))
 
             elif isinstance(_use_mask, dict):
                 if len(_use_mask) == self.M:
                     for dataset_key in self.values.keys():
                         if _use_mask.get(dataset_key) is None:
-                            raise ValueError("'data' has key {} (type {}) "\
-                                "but 'mask' does not, keys must be "\
+                            raise ValueError("data has key {} (type {}) "\
+                                "but (type) mask does not, keys must be "\
                                 "identical.".format(dataset_key,
                                     type(dataset_key)))
 
@@ -542,10 +542,10 @@ class DataFrame():
 
                 else:
                     raise ValueError("Shape mismatch: {} datasets "\
-                        "in 'data' but {} in 'mask', must be "\
+                        "in data but {} in (type) mask, must be "\
                         "identical.".format(self.M, len(_use_mask)))
             else:
-                raise TypeError("'mask' is of type "\
+                raise TypeError("(type) mask is of type "\
                     "{}, must be dict or array.".format(type(_use_mask)))
 
             # Check for consistency with shape of 'self.values' and for NaNs
@@ -553,20 +553,20 @@ class DataFrame():
                 _use_mask_dict_data = _use_mask_dict[dataset_key] 
                 if _use_mask_dict_data.shape == dataset_data.shape:
                     if np.sum(np.isnan(_use_mask_dict_data)) != 0:
-                        raise ValueError("NaNs in the data mask")
-                    if check_data_type:
-                        if not set(np.unique(_use_mask_dict_data)).issubset(set([0, 1])):
-                            raise ValueError("Type mask contains other values than 0 and 1")
+                        raise ValueError("NaNs in the (type) data mask")
+                    # if check_data_type:
+                    if not set(np.unique(_use_mask_dict_data)).issubset(set([0, 1])):
+                        raise ValueError("(Type) mask contains other values than 0 and 1")
                 else:
                     if self.analysis_mode == 'single':
-                        raise ValueError("Shape mismatch: 'data' is of shape "\
-                            "{}, 'mask' is of shape {}. Must be "\
+                        raise ValueError("Shape mismatch: data is of shape "\
+                            "{}, (type) mask is of shape {}. Must be "\
                             "identical.".format(dataset_data.shape,
                                 _use_mask_dict_data.shape))
                     elif self.analysis_mode == 'multiple':
                         raise ValueError("Shape mismatch: dataset {} "\
-                            "is of shape {} in 'data' and of shape {} in "\
-                            "'mask'. Must be identical.".format(dataset_key,
+                            "is of shape {} in data and of shape {} in "\
+                            "(type) mask. Must be identical.".format(dataset_key,
                                 dataset_data.shape,
                                 _use_mask_dict_data.shape))
 
@@ -884,35 +884,6 @@ class DataFrame():
                     vectorized_var.append((vector_var, vector_lag + lag))
             return vectorized_var
 
-
-
-        # if extended_summary_graph_lag is not None:
-        #     assert self.vector_vars does not contain lagged microvariables # only space-vectors
-        #     assert tau_max == 1  # or 0 if mode is 'summary_graph' /?
-        #     # Y = vectorize(Y)
-        #     varX, lagX = X[0]  # because X = [(i, -lag)]
-            
-        #     if lagX == 0:
-        #         pass #X = vectorize(X)
-        #     elif: lagX == -1:
-        #         X = [(varX, -lag) for lag in range(1, extended_summary_graph_lag + 1)]
-        #     else:
-        #         raise ValueError("Extended summary graph can only have tau_max = 1")
-
-        #     Znew = []
-        #     for z in Z:
-        #         varZ, lagZ = z   # z = (k, -1) or (k, -2) or (k, 0)
-        #         if: lagZ == 0:
-        #             Znew += z
-        #         elif: lagZ == -1:
-        #             Znew += [(varZ, -lag) for lag in range(1, extended_summary_graph_lag + 1)]   
-        #         elif: lagZ == -2:
-        #             Znew += [(varZ, -lag) for lag in range(2, 2*extended_summary_graph_lag + 1)]   
-        #         else:
-        #             raise ValueError("Extended summary graph can only have tau_max = 1")
-        #     Z = Znew
-
-
         X = vectorize(X) 
         Y = vectorize(Y) 
         Z = vectorize(Z) 
@@ -985,6 +956,8 @@ class DataFrame():
         elif cut_off == '2xtau_max_future':
             ## TODO: CHECK THIS
             max_lag = abs(np.array(XYZ)[:, 1].min())
+        # if vecotpr is not None or process_params is not none
+        # update maxlag as max(anylag, tau_max)
         else:
             raise ValueError("max_lag must be in {'2xtau_max', 'tau_max', 'max_lag', "\
                 "'max_lag_or_tau_max', '2xtau_max_future'}")
@@ -1061,10 +1034,13 @@ class DataFrame():
                 # amounts
                 n_blks = int(math.ceil(float(len(ref_points_here))/boot_blocklength))
 
-                if n_blks < 10:
+                if n_blks < 2:
                     raise ValueError("Only %d block(s) for block-sampling,"  %n_blks +
                                      " choose smaller boot_blocklength!")
-
+                elif n_blks < 10:
+                    warnings.warn("Only %d block(s) for block-sampling,"  %n_blks +
+                                     " choose smaller boot_blocklength!")
+                
                 # Get the starting indices for the blocks
                 blk_strt = random_state.choice(np.arange(len(ref_points_here) - boot_blocklength), size=n_blks, replace=True)
                 # Get the empty array of block resampled values
@@ -1125,8 +1101,10 @@ class DataFrame():
                         slice_select = np.prod(mask_dataset[xyz == cde, :] == False, axis=0)
                         use_indices_dataset *= slice_select
 
-            # Accordingly update the data array
+            # Accordingly update the data array and data type array
             samples_datasets[dataset_key] = samples_datasets[dataset_key][:, use_indices_dataset == 1]
+            if _data_type is not None:
+                data_types[dataset_key] = data_types[dataset_key][:, use_indices_dataset == 1]
 
         ## end for dataset_key, dataset_data in self.values.items()
 
