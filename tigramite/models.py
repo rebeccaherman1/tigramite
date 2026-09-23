@@ -435,7 +435,6 @@ class Models():
 
         #   soft interventions
         if intervention_type == 'soft':
-            print("Soft!\n")
             x_array = _to_sklearn(self.fit_results['observation_array'],
                                   _get_indices(self.fit_results['xyz'], 'x'))
             add_x_if_soft = lambda intervention_array : intervention_array + x_array

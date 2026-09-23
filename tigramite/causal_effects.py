@@ -152,7 +152,11 @@ class CausalEffects(Graphs):
 
         self.listM = list(self.M)
 
+
         # # TODO: need to prove that this is sufficient for non-identifiability!
+        # This is Jakob's note, I believe. It is true that for generalized back door, 
+        # we will fail when there is an overlap between X and M. But it's not true 
+        # for general ID!
         # if len(self.X.intersection(self._get_descendants(self.M))) > 0:
         #     raise ValueError("Not identifiable: Overlap between X and des(M)")
 
@@ -176,6 +180,8 @@ class CausalEffects(Graphs):
 
         # Here only check if S overlaps with des(Y), leave the option that S
         # contains variables in des(M) to the user
+        # Above is Jakob's note. But if the formula is what I think, then this is not 
+        # correct if there is overlap between S and des X, and that alone is not sufficient.
         if len(self.S.intersection(self.desY)) > 0:
             raise ValueError("Not identifiable: Conditions S overlap with des(Y).")
 
@@ -836,7 +842,12 @@ class CausalEffects(Graphs):
         lenX = get_vectorized_length(self.listX)
         lenS = get_vectorized_length(self.listS)
 
-        if intervention_data.shape[1] != lenX:
+        if len(intervention_data.shape) < 2:
+            if intervention_data.shape[0] != lenX:
+                raise ValueError("intervention_data must have len(X).")
+            else:
+                intervention_data = intervention_data.reshape((1,)+intervention_data.shape)
+        elif intervention_data.shape[1] != lenX:
             raise ValueError("intervention_data.shape[1] must be len(X).")
 
         if intervention_type not in {'hard', 'soft'}:
@@ -844,7 +855,10 @@ class CausalEffects(Graphs):
 
         if conditions_data is not None and lenS > 0:
             
-            if (conditions_data.shape[1] != lenS):
+            if len(conditions_data.shape)<2:
+                if lenS!=1:
+                    raise ValueError("conditions_data.shape[1] must be len(S) = {}.".format(lenS))
+            elif (conditions_data.shape[1] != lenS):
                 raise ValueError("conditions_data.shape[1] must be len(S).")
             if conditions_data.shape[0] != intervention_data.shape[0]:
                 raise ValueError("conditions_data.shape[0] must match intervention_data.shape[0].")
