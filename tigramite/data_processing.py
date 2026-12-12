@@ -42,6 +42,8 @@ def _select_variables(A, I=None, efficient_representation=False):
     the output of construct_array.
     """ 
     if I is not None:
+        if len(A.shape)==1:
+            return A[I]
         if efficient_representation:
             A = A[I,:]
         else:
