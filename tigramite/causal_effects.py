@@ -851,7 +851,7 @@ class CausalEffects(Graphs):
         Returns
         -------
         Results from prediction: an array of shape  (n_interventions, len(Y)).
-        If estimate_confidence = True, then a tuple is returned.
+        If return_further_pred_results = True, then a tuple is returned.
         """
 
         def get_vectorized_length(W):
