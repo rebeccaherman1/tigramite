@@ -348,12 +348,16 @@ class Models():
 
         Uses the model.predict() function of the sklearn model.
 
+        Below, dim(X) and dim(S) are the numbers of columns of X and S in
+        the dataframe: a vector variable counts as many columns as it has components
+        (see DataFrame.vector_vars), a scalar variable counts one.
+
         Parameters
         ----------
         intervention_data : numpy array
-            Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            Numpy array of shape (n_interventions, dim(X)) that contains the do(X) values.
         conditions_data : data object, optional
-            Numpy array of shape (n_interventions, len(S)) that contains the S=s values.
+            Numpy array of shape (n_interventions, dim(S)) that contains the S=s values.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function (model and
             conditional_model).
