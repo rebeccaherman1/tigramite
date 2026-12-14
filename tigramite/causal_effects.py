@@ -1272,6 +1272,12 @@ class CausalEffects(Graphs):
         # to make available adjustment set etc
         getattr(self, method)(**method_args)
 
+        if self.no_causal_path:
+            # No model to refit: predict_bootstrap_of repeats the prediction on the full data
+            # (the mean of Y, or zero for Wright), giving a zero-width interval.
+            self.bootstrap_results = {b: None for b in range(boot_samples)}
+            return self
+
         self.original_model = deepcopy(self.model)
 
         if self.verbosity > 0:
@@ -1346,22 +1352,30 @@ class CausalEffects(Graphs):
         n_interventions, _ = method_args['intervention_data'].shape
 
         boot_samples = len(self.bootstrap_results)
-        # bootstrap_predicted_array = np.zeros((boot_samples, n_interventions, lenY))
-        
-        for b in range(boot_samples): #self.bootstrap_results.keys():
-            self.model = self.bootstrap_results[b]
-            boot_effect = getattr(self, method)(**method_args)
 
-            if isinstance(boot_effect, tuple):
-                boot_effect = boot_effect[0]
-            
-            if b == 0:
-                bootstrap_predicted_array = np.zeros((boot_samples, ) + boot_effect.shape, 
-                                            dtype=boot_effect.dtype)
-            bootstrap_predicted_array[b] = boot_effect
+        if self.no_causal_path:
+            # the prediction on the full data checks the fit and gives the shape
+            effect = getattr(self, method)(**method_args)
+            if isinstance(effect, tuple):
+                effect = effect[0]
+            bootstrap_predicted_array = np.repeat(effect[np.newaxis], boot_samples, axis=0)
+        else:
+            # bootstrap_predicted_array = np.zeros((boot_samples, n_interventions, lenY))
 
-        # Reset model
-        self.model = self.original_model
+            for b in range(boot_samples): #self.bootstrap_results.keys():
+                self.model = self.bootstrap_results[b]
+                boot_effect = getattr(self, method)(**method_args)
+
+                if isinstance(boot_effect, tuple):
+                    boot_effect = boot_effect[0]
+
+                if b == 0:
+                    bootstrap_predicted_array = np.zeros((boot_samples, ) + boot_effect.shape, 
+                                                dtype=boot_effect.dtype)
+                bootstrap_predicted_array[b] = boot_effect
+
+            # Reset model
+            self.model = self.original_model
 
         # Confidence intervals for val_matrix; interval is two-sided
         c_int = (1. - (1. - conf_lev)/2.)
