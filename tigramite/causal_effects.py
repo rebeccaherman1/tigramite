@@ -58,6 +58,14 @@ class CausalEffects(Graphs):
         Whether to check whether S overlaps with M.
     verbosity : int, optional (default: 0)
         Level of verbosity.
+
+    Attributes
+    ----------
+    fitted_method : str or None
+        Fit method used last: 'total' after fit_total_effect, 'wright' after
+        fit_wright_effect, or None if no fit has succeeded yet. Used by
+        predict_total_effect and predict_wright_effect to check that the
+        corresponding fit method was called.
     """
 
     def __init__(self,
@@ -72,6 +80,9 @@ class CausalEffects(Graphs):
         
         self.verbosity = verbosity
         self.N = graph.shape[0]
+
+        # which fit method ('total' or 'wright') was used last; None until a fit succeeds
+        self.fitted_method = None
         
         if S is None:
             S = []
@@ -707,6 +718,14 @@ class CausalEffects(Graphs):
         return all_sets
 
 
+    def _check_fitted(self, method):
+        """Raise an error unless the last successful fit used fit_<method>_effect."""
+        if self.fitted_method != method:
+            last = ("this object has not been fitted" if self.fitted_method is None
+                    else "this object was last fitted with fit_%s_effect" % self.fitted_method)
+            raise ValueError("predict_%s_effect needs fit_%s_effect; %s."
+                             % (method, method, last))
+
     def fit_total_effect(self,
         dataframe, 
         estimator,
@@ -758,9 +777,18 @@ class CausalEffects(Graphs):
             set leads to a non-identifiable effect.
         """
 
+        # checked first, so that an unusable dataframe is not stored (and an earlier fit
+        # stays usable)
+        if self.N != dataframe.N:
+            raise ValueError("Dataset dimensions inconsistent with number of variables in graph.")
+
+        # records which fit method was used last; set again only when this fit succeeds
+        self.fitted_method = None
+
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
+            self.fitted_method = 'total'
             return self
 
         self.dataframe = dataframe
@@ -771,9 +799,6 @@ class CausalEffects(Graphs):
         #                      " You can estimate vector-valued effects by using multivariate X, Y, S."
         #                      " Note, however, that this requires assuming a graph at the level "
         #                      "of the components of X, Y, S, ...")
-
-        if self.N != self.dataframe.N:
-            raise ValueError("Dataset dimensions inconsistent with number of variables in graph.")
 
         #constructed sets are truly sets and have no duplicates or unwanted overlaps
         if adjustment_set == 'optimal':
@@ -814,6 +839,7 @@ class CausalEffects(Graphs):
                 cut_off='tau_max',
                 return_data=False)
 
+        self.fitted_method = 'total'
         return self
 
     def predict_total_effect(self, 
@@ -861,6 +887,8 @@ class CausalEffects(Graphs):
         Results from prediction: an array of shape  (n_interventions, dim(Y)).
         If return_further_pred_results = True, then a tuple is returned.
         """
+
+        self._check_fitted('total')
 
         def get_vectorized_length(W):
             return sum([len(self.dataframe.vector_vars[w[0]]) for w in W])
@@ -962,9 +990,13 @@ class CausalEffects(Graphs):
             is not used. Explained in tutorial on masking and missing values.
         """
 
+        # records which fit method was used last; set again only when this fit succeeds
+        self.fitted_method = None
+
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
+            self.fitted_method = 'wright'
             return self
 
         if data_transform is not None:
@@ -1120,6 +1152,7 @@ class CausalEffects(Graphs):
 
         # self.effect = effect
         self.model.fit_results = fit_results
+        self.fitted_method = 'wright'
         return self
  
     def predict_wright_effect(self, 
@@ -1139,6 +1172,8 @@ class CausalEffects(Graphs):
         -------
         Results from prediction: an array of shape  (n_interventions, len(Y)).
         """
+
+        self._check_fitted('wright')
 
         lenX = len(self.listX)
         lenY = len(self.listY)
