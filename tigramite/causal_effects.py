@@ -1041,8 +1041,22 @@ class CausalEffects(Graphs):
             is not used. Explained in tutorial on masking and missing values.
         """
 
+        # checked first, so that an unusable dataframe is not stored
+        if dataframe.has_vector_data:
+            raise ValueError("vector_vars in DataFrame cannot be used together with Wright method!"
+                             " You can either 1) estimate vector-valued effects by using multivariate (X, Y, S)"
+                             " together with assuming a graph at the level of the components of (X, Y, S), "
+                             " or 2) use vector_vars together with fit_total_effect and an estimator"
+                             " that supports multiple outputs.")
+
+        if data_transform is not None:
+            raise ValueError("data_transform not implemented for Wright estimator."
+                             " You can preprocess data yourself beforehand.")
+
         # records which fit method was used last; set again only when this fit succeeds
         self.fitted_method = None
+
+        self.dataframe = dataframe
 
         if self.no_causal_path:
             if self.verbosity > 0:
@@ -1050,19 +1064,7 @@ class CausalEffects(Graphs):
             self.fitted_method = 'wright'
             return self
 
-        if data_transform is not None:
-            raise ValueError("data_transform not implemented for Wright estimator."
-                             " You can preprocess data yourself beforehand.")
-
         import sklearn.linear_model
-
-        self.dataframe = dataframe
-        if self.dataframe.has_vector_data:
-            raise ValueError("vector_vars in DataFrame cannot be used together with Wright method!"
-                             " You can either 1) estimate vector-valued effects by using multivariate (X, Y, S)"
-                             " together with assuming a graph at the level of the components of (X, Y, S), "
-                             " or 2) use vector_vars together with fit_total_effect and an estimator"
-                             " that supports multiple outputs.")
 
         estimator = sklearn.linear_model.LinearRegression()
 
@@ -1216,12 +1218,16 @@ class CausalEffects(Graphs):
         ----------
         intervention_data : numpy array
             Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            The prediction is the effect relative to do(X=0), so pass the change in X of
+            interest (or anomalies, if X is an anomaly).
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
 
         Returns
         -------
         Results from prediction: an array of shape  (n_interventions, len(Y)).
+        This is the linear effect (path coefficients times do(X) values, without
+        intercept), so it is zero if there is no causal path from X to Y.
         """
 
         self._check_fitted('wright')
