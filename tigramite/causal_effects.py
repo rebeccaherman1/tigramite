@@ -879,6 +879,7 @@ class CausalEffects(Graphs):
         aggregation_func=np.mean,
         transform_interventions_and_prediction=False,
         intervention_type='hard',
+        as_cube=False,
         ):
         """Predict effect of intervention with fitted model.
 
@@ -901,6 +902,9 @@ class CausalEffects(Graphs):
             the entire results can be returned.
         aggregation_func : callable
             Callable applied to output of 'predict'. Default is 'np.mean'.
+            It is called with axis=0 (the samples). It may also return several
+            values per Y column (e.g. all samples, or quantiles), as long as the Y
+            columns are along its last axis; see as_cube.
         transform_interventions_and_prediction : bool (default: False)
             Whether to apply the data_transform to intervention_data and conditions_data
             and its inverse to the prediction results. If False and a data_transform was
@@ -910,11 +914,37 @@ class CausalEffects(Graphs):
         intervention_type : {'hard', 'soft'}
             Specify whether intervention is 'hard' (set value) or 'soft' 
             (add value to observed data).
+        as_cube : bool (default: False)
+            If True, return the prediction as iris cube(s) on the grid of each Y variable,
+            in the variables' original units, instead of an array. Requires a dataframe
+            that can build cubes (one with a to_static_cubes method, such as a
+            GriddedDataFrame made with from_cubes) and, if a data_transform was used,
+            transform_interventions_and_prediction=True.
+
+            For each Y variable, the prediction is
+
+            - a single cube, if intervention_data is 1D (one intervention of
+              shape (dim(X),));
+            - an iris CubeList with one cube per intervention, in the order of the rows
+              of intervention_data, if intervention_data is 2D (this includes a single
+              row of shape (1, dim(X))).
+
+            With one Y variable, that cube or CubeList is returned directly. With several
+            Y variables, a dict is returned that maps each variable's name to its cube or
+            CubeList (the key is (name, lag) if a variable appears in Y at more than one
+            lag).
+
+            If aggregation_func returns several values per Y column (e.g. all samples,
+            or quantiles), each cube gets a leading dimension with the coordinate
+            'sample' (0, 1, ...) holding those values. Without a causal path and
+            without conditions S, aggregation_func is not used and the cubes hold the
+            mean of Y.
         
         Returns
         -------
-        Results from prediction: an array of shape  (n_interventions, dim(Y)).
-        If return_further_pred_results = True, then a tuple is returned.
+        Results from prediction: an array of shape  (n_interventions, dim(Y)), or with
+        as_cube=True the cube(s) described there. If return_further_pred_results = True,
+        then a tuple is returned (with as_cube=True: the cube(s) and the further results).
         Without a causal path from X to Y, the prediction does not depend on
         intervention_data: it is the mean of Y (estimated in fit_total_effect, with the
         mask and missing values handled as in a fit), or with conditions S the
@@ -943,6 +973,70 @@ class CausalEffects(Graphs):
                 lenX = self.model.get_transformed_length('x')
                 lenS = self.model.get_transformed_length('z')
             space = " after the data_transform"
+
+        single_intervention = len(intervention_data.shape) < 2
+
+        def to_cubes(prediction):
+            """Prediction -> cube(s) of Y.
+
+            The prediction has one row per intervention. Within a row, aggregation_func
+            gives one value per Y column (the default mean) or several (e.g. all samples,
+            or quantiles), with the Y columns along the last axis. Axes of length 1 have
+            been squeezed away, e.g. the column axis for a single Y column.
+            """
+            n_columns = get_vectorized_length(self.listY)
+            n_rows = len(intervention_data)
+            # the squeeze can only have removed the column axis if there is a single Y column
+            if prediction.shape[0] != n_rows or (n_columns > 1 and prediction.shape[-1] != n_columns):
+                raise ValueError("as_cube=True needs the Y columns along the last axis of what "
+                                 "aggregation_func returns, but the prediction of shape {} does "
+                                 "not fit {} intervention(s) and {} Y columns.".format(
+                                     prediction.shape, n_rows, n_columns))
+            # (interventions, values per Y column, Y columns), restoring squeezed axes
+            prediction = prediction.reshape(n_rows, -1, n_columns)
+            n_samples = prediction.shape[1]
+
+            if n_samples == 1: #For any usual aggregation function.
+                # one value per Y column: plain maps, as without samples
+                values = prediction[:, 0, :]            # (interventions, Y columns)
+                if single_intervention:
+                    values = values[0]                  # one cube instead of a CubeList
+                return self.dataframe.to_static_cubes(self.listY, values)
+
+            # several values per Y column: one cube with a 'sample' dimension per intervention
+            per_intervention = [stack_samples(self.dataframe.to_static_cubes(self.listY, values))
+                                for values in prediction]
+            if single_intervention:
+                return per_intervention[0]
+            if isinstance(per_intervention[0], dict):
+                return {key: to_cubelist([cubes[key] for cubes in per_intervention])
+                        for key in per_intervention[0]}
+            return to_cubelist(per_intervention)
+
+        def stack_samples(cubes):
+            """CubeList of one cube per sample -> one cube with a leading 'sample'
+            dimension (for each Y variable, if a dict)."""
+            import iris.coords
+            if isinstance(cubes, dict):
+                return {key: stack_samples(value) for key, value in cubes.items()}
+            for index, cube in enumerate(cubes):
+                cube.add_aux_coord(iris.coords.AuxCoord(index, long_name='sample', units='1'))
+            return cubes.merge_cube()
+
+        def to_cubelist(cubes):
+            import iris.cube
+            return iris.cube.CubeList(cubes)
+
+        # checked before the shapes, so that a missing transform flag is reported as such
+        if as_cube:
+            if not hasattr(self.dataframe, 'to_static_cubes'):
+                raise ValueError("as_cube=True needs the model to be fitted on a dataframe that can "
+                                 "build cubes (e.g. GriddedDataFrame.from_cubes).")
+            if (self.model is not None and self.model.data_transform is not None
+                    and not transform_interventions_and_prediction):
+                raise ValueError("as_cube=True with a data_transform needs "
+                                 "transform_interventions_and_prediction=True (cubes are in the "
+                                 "variables' original units).")
 
         if len(intervention_data.shape) < 2:
             if intervention_data.shape[0] != lenX:
@@ -982,6 +1076,8 @@ class CausalEffects(Graphs):
                 # computed in fit_total_effect (in original units: no data transform is
                 # fitted in this case)
                 effect = np.tile(self._no_path_y_mean, (len(intervention_data), 1))
+                if as_cube:
+                    return to_cubes(effect)
                 return effect
             # With conditions, E[Y | do(X=x), S=s] = E[Y | S=s] for every x: the regression
             # of Y on S fitted in fit_total_effect, evaluated at conditions_data
@@ -1002,6 +1098,11 @@ class CausalEffects(Graphs):
                 aggregation_func=aggregation_func,
                 intervention_type=intervention_type,) 
 
+        if as_cube:
+            if return_further_pred_results:
+                prediction, further = effect
+                return to_cubes(prediction), further
+            return to_cubes(effect)
         return effect
 
     def fit_wright_effect(self,
