@@ -785,13 +785,42 @@ class CausalEffects(Graphs):
         # records which fit method was used last; set again only when this fit succeeds
         self.fitted_method = None
 
+        # kept also without a causal path (predict_total_effect uses it for the shapes of
+        # inputs and predictions, and to build cubes)
+        self.dataframe = dataframe
+
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
+            if len(self.listS) == 0:
+                # E[Y | do(X=x)] = E[Y]: the mean of Y's samples, with the mask and missing
+                # values handled as in a fit, but without cutting off time steps for lags
+                # other than Y's own (cut_off='max_lag')
+                y_lag = max(abs(lag) for (var, lag) in self.listY)
+                y_array = dataframe.construct_array(X=[], Y=self.listY, Z=[], tau_max=y_lag,
+                                                    mask_type=mask_type, cut_off='max_lag',
+                                                    verbosity=self.verbosity)[0]
+                self._no_path_y_mean = np.nanmean(y_array, axis=1)
+                self.model = None
+            else:
+                # E[Y | do(X=x), S=s] = E[Y | S=s]: a regression of Y on S (S in the role
+                # of X, no adjustment set), with the estimator used for conditioning on S
+                self.model = Models(
+                                dataframe=dataframe,
+                                model=(estimator if conditional_estimator is None
+                                       else conditional_estimator),
+                                data_transform=data_transform,
+                                mask_type=mask_type,
+                                verbosity=self.verbosity,
+                                transform_by_vector=transform_by_vector)
+                self.model.get_general_fitted_model(
+                        Y=self.listY, X=self.listS, Z=[],
+                        tau_max=self.tau_max,
+                        cut_off='tau_max',
+                        return_data=False)
             self.fitted_method = 'total'
             return self
 
-        self.dataframe = dataframe
         self.conditional_estimator = conditional_estimator
 
         # if self.dataframe.has_vector_data:
@@ -886,6 +915,10 @@ class CausalEffects(Graphs):
         -------
         Results from prediction: an array of shape  (n_interventions, dim(Y)).
         If return_further_pred_results = True, then a tuple is returned.
+        Without a causal path from X to Y, the prediction does not depend on
+        intervention_data: it is the mean of Y (estimated in fit_total_effect, with the
+        mask and missing values handled as in a fit), or with conditions S the
+        regression of Y on S evaluated at conditions_data.
         """
 
         self._check_fitted('total')
@@ -899,12 +932,16 @@ class CausalEffects(Graphs):
         lenX = get_vectorized_length(self.listX)
         lenS = get_vectorized_length(self.listS)
         space = ""
-        if (not self.no_causal_path and self.model.fitted_data_transform is not None
+        if (self.model is not None and self.model.fitted_data_transform is not None
                 and not transform_interventions_and_prediction):
             # inputs are then expected in the transformed space, whose number of columns
             # can differ (e.g. PCA)
-            lenX = self.model.get_transformed_length('x')
-            lenS = self.model.get_transformed_length('z')
+            if self.no_causal_path:
+                # model of Y on S, with S in the role of X; interventions are not used
+                lenS = self.model.get_transformed_length('x')
+            else:
+                lenX = self.model.get_transformed_length('x')
+                lenS = self.model.get_transformed_length('z')
             space = " after the data_transform"
 
         if len(intervention_data.shape) < 2:
@@ -940,16 +977,30 @@ class CausalEffects(Graphs):
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
-            return np.zeros((len(intervention_data), len(self.listY)))
-
-        effect = self.model.get_general_prediction(
-            intervention_data=intervention_data,
-            conditions_data=conditions_data,
-            pred_params=pred_params,
-            return_further_pred_results=return_further_pred_results,
-            transform_interventions_and_prediction=transform_interventions_and_prediction,
-            aggregation_func=aggregation_func,
-            intervention_type=intervention_type,) 
+            if len(self.listS) == 0:
+                # Without a causal path, E[Y | do(X=x)] = E[Y] for every x: the mean of Y
+                # computed in fit_total_effect (in original units: no data transform is
+                # fitted in this case)
+                effect = np.tile(self._no_path_y_mean, (len(intervention_data), 1))
+                return effect
+            # With conditions, E[Y | do(X=x), S=s] = E[Y | S=s] for every x: the regression
+            # of Y on S fitted in fit_total_effect, evaluated at conditions_data
+            effect = self.model.get_general_prediction(
+                intervention_data=conditions_data.reshape(len(intervention_data), -1),
+                pred_params=pred_params,
+                return_further_pred_results=return_further_pred_results,
+                transform_interventions_and_prediction=transform_interventions_and_prediction,
+                aggregation_func=aggregation_func,
+                intervention_type='hard',)
+        else:
+            effect = self.model.get_general_prediction(
+                intervention_data=intervention_data,
+                conditions_data=conditions_data,
+                pred_params=pred_params,
+                return_further_pred_results=return_further_pred_results,
+                transform_interventions_and_prediction=transform_interventions_and_prediction,
+                aggregation_func=aggregation_func,
+                intervention_type=intervention_type,) 
 
         return effect
 
