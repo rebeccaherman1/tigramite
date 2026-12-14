@@ -1,0 +1,43 @@
+adj  Y               transform input     raw shape  reshaped   same?  as_cube
+yes  index (1 col)   none      1D        (1,)       (1, 1)     True   Cube
+yes  index (1 col)   none      (1,dimX)  (1,)       (1, 1)     True   CubeList
+yes  index (1 col)   none      (2,dimX)  (2,)       (2, 1)     True   CubeList
+yes  index (1 col)   StdScaler 1D        (1,)       (1, 1)     True   Cube
+yes  index (1 col)   StdScaler (1,dimX)  (1,)       (1, 1)     True   CubeList
+yes  index (1 col)   StdScaler (2,dimX)  (2,)       (2, 1)     True   CubeList
+yes  PSL (12 cols)   none      1D        (1, 12)    (1, 12)    True   Cube
+yes  PSL (12 cols)   none      (1,dimX)  (1, 12)    (1, 12)    True   CubeList
+yes  PSL (12 cols)   none      (2,dimX)  (2, 12)    (2, 12)    True   CubeList
+yes  PSL (12 cols)   StdScaler 1D        (1, 12)    (1, 12)    True   Cube
+yes  PSL (12 cols)   StdScaler (1,dimX)  (1, 12)    (1, 12)    True   CubeList
+yes  PSL (12 cols)   StdScaler (2,dimX)  (2, 12)    (2, 12)    True   CubeList
+yes  PSL (12 cols)   PCA       1D        (1, 12)    (1, 12)    True   Cube
+yes  PSL (12 cols)   PCA       (1,dimX)  (1, 12)    (1, 12)    True   CubeList
+yes  PSL (12 cols)   PCA       (2,dimX)  (2, 12)    (2, 12)    True   CubeList
+yes  PSL+index (13)  none      1D        (1, 13)    (1, 13)    True   dict(Cube,Cube)
+yes  PSL+index (13)  none      (1,dimX)  (1, 13)    (1, 13)    True   dict(CubeList,CubeList)
+yes  PSL+index (13)  none      (2,dimX)  (2, 13)    (2, 13)    True   dict(CubeList,CubeList)
+yes  PSL+index (13)  StdScaler 1D        (1, 13)    (1, 13)    True   dict(Cube,Cube)
+yes  PSL+index (13)  StdScaler (1,dimX)  (1, 13)    (1, 13)    True   dict(CubeList,CubeList)
+yes  PSL+index (13)  StdScaler (2,dimX)  (2, 13)    (2, 13)    True   dict(CubeList,CubeList)
+no   index (1 col)   none      1D        (1,)       (1, 1)     True   Cube
+no   index (1 col)   none      (1,dimX)  (1,)       (1, 1)     True   CubeList
+no   index (1 col)   none      (2,dimX)  (2,)       (2, 1)     True   CubeList
+no   index (1 col)   StdScaler 1D        (1,)       (1, 1)     True   Cube
+no   index (1 col)   StdScaler (1,dimX)  (1,)       (1, 1)     True   CubeList
+no   index (1 col)   StdScaler (2,dimX)  (2,)       (2, 1)     True   CubeList
+no   PSL (12 cols)   none      1D        (1, 12)    (1, 12)    True   Cube
+no   PSL (12 cols)   none      (1,dimX)  (1, 12)    (1, 12)    True   CubeList
+no   PSL (12 cols)   none      (2,dimX)  (2, 12)    (2, 12)    True   CubeList
+no   PSL (12 cols)   StdScaler 1D        (1, 12)    (1, 12)    True   Cube
+no   PSL (12 cols)   StdScaler (1,dimX)  (1, 12)    (1, 12)    True   CubeList
+no   PSL (12 cols)   StdScaler (2,dimX)  (2, 12)    (2, 12)    True   CubeList
+no   PSL (12 cols)   PCA       1D        (1, 12)    (1, 12)    True   Cube
+no   PSL (12 cols)   PCA       (1,dimX)  (1, 12)    (1, 12)    True   CubeList
+no   PSL (12 cols)   PCA       (2,dimX)  (2, 12)    (2, 12)    True   CubeList
+no   PSL+index (13)  none      1D        (1, 13)    (1, 13)    True   dict(Cube,Cube)
+no   PSL+index (13)  none      (1,dimX)  (1, 13)    (1, 13)    True   dict(CubeList,CubeList)
+no   PSL+index (13)  none      (2,dimX)  (2, 13)    (2, 13)    True   dict(CubeList,CubeList)
+no   PSL+index (13)  StdScaler 1D        (1, 13)    (1, 13)    True   dict(Cube,Cube)
+no   PSL+index (13)  StdScaler (1,dimX)  (1, 13)    (1, 13)    True   dict(CubeList,CubeList)
+no   PSL+index (13)  StdScaler (2,dimX)  (2, 13)    (2, 13)    True   dict(CubeList,CubeList)
