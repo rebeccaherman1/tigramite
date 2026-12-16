@@ -627,7 +627,8 @@ class Models():
             # Get the dimensions out of the constructed array
             dim, T = array.shape
             dim_z = dim - 2
-            # Transform the data if needed
+            # Transform the data if needed (None if no transform)
+            fDT = None
             if self.data_transform is not None:
                 fDT, array = self._fit_transform(array)
             # Cache the results
