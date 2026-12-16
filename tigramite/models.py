@@ -19,6 +19,15 @@ from tigramite.data_processing import DataFrame, _select_variables, _get_num_var
 from tigramite.pcmci import PCMCI
 from collections import defaultdict, OrderedDict
 
+#Names of the node types in CausalEffects (where conditions are called S and the adjustment set Z),
+#for the codes in index_codes (data_processing.py); update both together. Used as keys of
+#fitted_data_transform when transform_by_vector=False. The order is that of the rows of the array
+#from construct_array (X, Y, S, Z).
+index_names = {'x' : 'X',
+               'y' : 'Y',
+               'z' : 'S',
+               'e' : 'Z'}
+
 #uses the vector_nodes array to determine indices of data variables that correspond to the ith vector-level (var, lag). 
 def _get_vector_node(vector_nodes, i):
     return _where(vector_nodes,i)
@@ -113,11 +122,6 @@ class Models():
         loc_transform = deepcopy(self.data_transform)
         loc_array = _from_sklearn(loc_transform.fit_transform(loc_array))
         return (loc_transform, loc_array)
-
-    #transforms data divided by XYZ. Returns only the fitted transform.
-    def _fit_xyz_transform(self, array, xyz, xyzid):
-        loc_indices = _get_indices(xyz, xyzid)
-        return self._fit_transform(array, I=loc_indices)[0]
 
     #transforms data separated by vector node and lag. Returns fitted transform and transformed data.
     def _fit_vector_transform(self, array, vector_nodes, i):
@@ -223,20 +227,26 @@ class Models():
 
             self.fitted_data_transform = {}
             
-            #original functionality. assumes that transforms work element-wise (does not hold for PCA)
+            #transforms by node type: X, Y, S (conditions) and Z (adjustment set) each get their
+            #own transform, and the transformed parts are concatenated. Works also for transforms
+            #that change the number of columns (e.g. PCA, applied to all of X jointly, etc.).
             if not self.transform_by_vector:
-                transform_names = {'x': 'X', 'y': 'Y', 'z': 'S'}
-                # Fit only X, Y, and S for later use in transforming input. 
-                #S may be prescribed, and thus the transform should be saved, while Z is determined internally.
-                if len(self.conditions) == 0:
-                    sep_transforms = ['x', 'y']
-                else:
-                    sep_transforms = transform_names.keys()
-                for w in sep_transforms:
-                    #each key will correspond to a single transform or to a list of transforms
-                    self.fitted_data_transform[transform_names[w]] = self._fit_xyz_transform(array, xyz, w)
-                # Now transform whole array
-                array = self._fit_transform(array)[1]
+                #X, Y, and S transforms are saved (under their names in index_names) for later use
+                #in transforming input and predictions. S may be prescribed, while Z is determined
+                #internally, so the transform of Z is only used here.
+                array_list = []
+                xyz_list = []
+                for w, name in index_names.items():
+                    I = _get_indices(xyz, w)
+                    if len(I) == 0:
+                        continue
+                    w_transform, w_array = self._fit_transform(array, I=I)
+                    if name != 'Z':
+                        self.fitted_data_transform[name] = w_transform
+                    array_list += [w_array]
+                    xyz_list += [get_index_code(w)]*_get_num_variables(w_array, efficient_representation=True)
+                array = np.concatenate(array_list) #in language of tigramite
+                xyz = np.array(xyz_list)
             
             #store the transforms by (var, lag), and make a new xyz array. 
             #Can access X transforms later by looking at self.X
