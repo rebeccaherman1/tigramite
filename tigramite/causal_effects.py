@@ -58,6 +58,17 @@ class CausalEffects(Graphs):
         Whether to check whether S overlaps with M.
     verbosity : int, optional (default: 0)
         Level of verbosity.
+
+    Attributes
+    ----------
+    fitted_method : str or None
+        Fit method used last: 'total' after fit_total_effect, 'wright' after
+        fit_wright_effect, or None if no fit has succeeded yet. Used by
+        predict_total_effect and predict_wright_effect to check that the
+        corresponding fit method was called.
+    bootstrap_results : dict or None
+        Models fitted by fit_bootstrap_of, one per bootstrap sample, or None if
+        fit_bootstrap_of has not been called. Used by predict_bootstrap_of.
     """
 
     def __init__(self,
@@ -72,6 +83,11 @@ class CausalEffects(Graphs):
         
         self.verbosity = verbosity
         self.N = graph.shape[0]
+
+        # which fit method ('total' or 'wright') was used last; None until a fit succeeds
+        self.fitted_method = None
+        # models fitted on bootstrap samples by fit_bootstrap_of; None until it is called
+        self.bootstrap_results = None
         
         if S is None:
             S = []
@@ -707,6 +723,37 @@ class CausalEffects(Graphs):
         return all_sets
 
 
+    def _check_fitted(self, method):
+        """Raise an error unless the last successful fit used fit_<method>_effect.
+
+        Parameters
+        ----------
+        method : {'total', 'wright'}
+            The fit method that the calling prediction needs, e.g. 'total' for
+            predict_total_effect.
+        """
+        if self.fitted_method != method:
+            last = ("this object has not been fitted" if self.fitted_method is None
+                    else "this object was last fitted with fit_%s_effect" % self.fitted_method)
+            raise ValueError("predict_%s_effect needs fit_%s_effect; %s."
+                             % (method, method, last))
+
+    def _check_dataframe(self, dataframe):
+        """Check that the dataframe fits the graph, and store it as self.dataframe.
+
+        Called first in the fit methods, so that an unusable dataframe is not stored
+        (and an earlier fit stays usable).
+
+        Parameters
+        ----------
+        dataframe : data object
+            Tigramite dataframe object passed to the fit method.
+        """
+        if self.N != dataframe.N:
+            raise ValueError("Dataset dimensions inconsistent with number of variables in graph.")
+        self.dataframe = dataframe
+
+
     def fit_total_effect(self,
         dataframe, 
         estimator,
@@ -758,12 +805,19 @@ class CausalEffects(Graphs):
             set leads to a non-identifiable effect.
         """
 
+        # checked first, so that an unusable dataframe is not stored (and an earlier fit
+        # stays usable)
+        self._check_dataframe(dataframe)
+
+        # records which fit method was used last; set again only when this fit succeeds
+        self.fitted_method = None
+
         if self.no_causal_path:
             if self.verbosity > 0:
                 print("No causal path from X to Y exists.")
+            self.fitted_method = 'total'
             return self
 
-        self.dataframe = dataframe
         self.conditional_estimator = conditional_estimator
 
         # if self.dataframe.has_vector_data:
@@ -771,9 +825,6 @@ class CausalEffects(Graphs):
         #                      " You can estimate vector-valued effects by using multivariate X, Y, S."
         #                      " Note, however, that this requires assuming a graph at the level "
         #                      "of the components of X, Y, S, ...")
-
-        if self.N != self.dataframe.N:
-            raise ValueError("Dataset dimensions inconsistent with number of variables in graph.")
 
         #constructed sets are truly sets and have no duplicates or unwanted overlaps
         if adjustment_set == 'optimal':
@@ -814,6 +865,7 @@ class CausalEffects(Graphs):
                 cut_off='tau_max',
                 return_data=False)
 
+        self.fitted_method = 'total'
         return self
 
     def predict_total_effect(self, 
@@ -865,6 +917,8 @@ class CausalEffects(Graphs):
         Results from prediction: an array of shape  (n_interventions, dim(Y)).
         If return_further_pred_results = True, then a tuple is returned.
         """
+
+        self._check_fitted('total')
 
         if self.no_causal_path:
             if self.verbosity > 0:
@@ -919,24 +973,31 @@ class CausalEffects(Graphs):
             is not used. Explained in tutorial on masking and missing values.
         """
 
-        if self.no_causal_path:
-            if self.verbosity > 0:
-                print("No causal path from X to Y exists.")
-            return self
-
+        # checks of the inputs come before the dataframe is stored
         if data_transform is not None:
             raise ValueError("data_transform not implemented for Wright estimator."
                              " You can preprocess data yourself beforehand.")
 
-        import sklearn.linear_model
-
-        self.dataframe = dataframe
-        if self.dataframe.has_vector_data:
+        if dataframe.has_vector_data:
             raise ValueError("vector_vars in DataFrame cannot be used together with Wright method!"
                              " You can either 1) estimate vector-valued effects by using multivariate (X, Y, S)"
                              " together with assuming a graph at the level of the components of (X, Y, S), "
                              " or 2) use vector_vars together with fit_total_effect and an estimator"
                              " that supports multiple outputs.")
+
+        self._check_dataframe(dataframe)
+
+        # records which fit method was used last; set again only when this fit succeeds
+        self.fitted_method = None
+
+        if self.no_causal_path:
+            if self.verbosity > 0:
+                print("No causal path from X to Y exists.")
+            self.fitted_method = 'wright'
+            return self
+
+        import sklearn.linear_model
+
 
         estimator = sklearn.linear_model.LinearRegression()
 
@@ -1077,6 +1138,7 @@ class CausalEffects(Graphs):
 
         # self.effect = effect
         self.model.fit_results = fit_results
+        self.fitted_method = 'wright'
         return self
  
     def predict_wright_effect(self, 
@@ -1096,6 +1158,8 @@ class CausalEffects(Graphs):
         -------
         Results from prediction: an array of shape  (n_interventions, len(Y)).
         """
+
+        self._check_fitted('wright')
 
         lenX = len(self.listX)
         lenY = len(self.listY)
@@ -1250,6 +1314,10 @@ class CausalEffects(Graphs):
         -------
         confidence_intervals : numpy array
         """
+
+        if self.bootstrap_results is None:
+            raise ValueError("predict_bootstrap_of needs fit_bootstrap_of; this object has "
+                             "no bootstrap fit.")
 
         valid_methods = ['predict_total_effect',
                          'predict_wright_effect',
