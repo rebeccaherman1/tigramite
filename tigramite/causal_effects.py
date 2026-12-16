@@ -827,14 +827,22 @@ class CausalEffects(Graphs):
         ):
         """Predict effect of intervention with fitted model.
 
-        Uses the model.predict() function of the sklearn model.
+        Uses the model.predict() function of the sklearn model. The inputs are
+        checked by Models.get_general_prediction.
+
+        Below, dim(X), dim(S) and dim(Y) are the numbers of columns of X, S and Y in
+        the dataframe: a vector variable counts as many columns as it has components
+        (see DataFrame.vector_vars), a scalar variable counts one.
 
         Parameters
         ----------
         intervention_data : numpy array
-            Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            Numpy array of shape (n_interventions, dim(X)) that contains the do(X) values.
+            A 1D array of length dim(X) is a single intervention.
         conditions_data : data object, optional
-            Numpy array of shape (n_interventions, len(S)) that contains the S=s values.
+            Numpy array of shape (n_interventions, dim(S)) that contains the S=s values.
+            Required if S was given, and only then. If dim(S) = 1, a 1D array of length
+            n_interventions is also accepted.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
         return_further_pred_results : bool, optional (default: False)
@@ -843,48 +851,20 @@ class CausalEffects(Graphs):
         aggregation_func : callable
             Callable applied to output of 'predict'. Default is 'np.mean'.
         transform_interventions_and_prediction : bool (default: False)
-            Whether to perform the inverse data_transform on prediction results.
+            Whether to apply the data_transform to intervention_data and conditions_data
+            and its inverse to the prediction results. If False and a data_transform was
+            used, intervention_data and conditions_data must already be in the transformed
+            space, with as many columns as X and S have after the transform (e.g. the
+            number of PCA components), and the prediction is also in that space.
         intervention_type : {'hard', 'soft'}
             Specify whether intervention is 'hard' (set value) or 'soft' 
             (add value to observed data).
         
         Returns
         -------
-        Results from prediction: an array of shape  (n_interventions, len(Y)).
+        Results from prediction: an array of shape  (n_interventions, dim(Y)).
         If return_further_pred_results = True, then a tuple is returned.
         """
-
-        # lenX = len(self.listX)
-        # lenS = len(self.listS)
-
-        lenX = self.model.get_vectorized_length('X')
-        lenS = self.model.get_vectorized_length('S')
-
-        if len(intervention_data.shape) < 2:
-            if intervention_data.shape[0] != lenX:
-                raise ValueError("intervention_data must have len(X).")
-            else:
-                intervention_data = intervention_data.reshape((1,)+intervention_data.shape)
-        elif intervention_data.shape[1] != lenX:
-            raise ValueError("intervention_data.shape[1] must be len(X).")
-
-        if intervention_type not in {'hard', 'soft'}:
-            raise ValueError("intervention_type must be 'hard' or 'soft'.")
-
-        if conditions_data is not None and lenS > 0:
-            
-            if len(conditions_data.shape)<2:
-                if lenS!=1:
-                    raise ValueError("conditions_data.shape[1] must be len(S) = {}.".format(lenS))
-            elif (conditions_data.shape[1] != lenS):
-                raise ValueError("conditions_data.shape[1] must be len(S).")
-            if conditions_data.shape[0] != intervention_data.shape[0]:
-                raise ValueError("conditions_data.shape[0] must match intervention_data.shape[0].")
-        elif conditions_data is not None and lenS == 0:
-            raise ValueError("conditions_data specified, but S=None or empty.")
-        elif conditions_data is None and lenS > 0:
-            raise ValueError("S specified, but conditions_data is None.")
-
 
         if self.no_causal_path:
             if self.verbosity > 0:

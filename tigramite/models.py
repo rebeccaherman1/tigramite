@@ -451,17 +451,28 @@ class Models():
 
         Uses the model.predict() function of the sklearn model.
 
+        Below, dim(X) and dim(S) are the numbers of columns of X and S in
+        the dataframe: a vector variable counts as many columns as it has components
+        (see DataFrame.vector_vars), a scalar variable counts one.
+
         Parameters
         ----------
         intervention_data : numpy array
-            Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            Numpy array of shape (n_interventions, dim(X)) that contains the do(X) values.
+            A 1D array of length dim(X) is a single intervention.
         conditions_data : data object, optional
-            Numpy array of shape (n_interventions, len(S)) that contains the S=s values.
+            Numpy array of shape (n_interventions, dim(S)) that contains the S=s values.
+            Required if conditions S were given in the fit, and only then. If dim(S) = 1,
+            a 1D array of length n_interventions is also accepted.
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function (model and
             conditional_model).
         transform_interventions_and_prediction : bool (default: False)
-            Whether to perform the inverse data_transform on prediction results.
+            Whether to apply the data_transform to intervention_data and conditions_data
+            and its inverse to the prediction results. If False and a data_transform was
+            used, intervention_data and conditions_data must already be in the transformed
+            space, with as many columns as X and S have after the transform (e.g. the
+            number of PCA components), and the prediction is also in that space.
         return_further_pred_results : bool, optional (default: False)
             In case the predictor class returns more than just the expected value,
             the entire results can be returned.
@@ -482,7 +493,13 @@ class Models():
         # Check the model is fitted.
         if self.fit_results is None:
             raise ValueError("Model not yet fitted.")
-        use_conditions = self.conditions is not None and conditions_data is not None
+        if intervention_type not in {'hard', 'soft'}:
+            raise ValueError("intervention_type must be 'hard' or 'soft'.")
+        use_conditions = len(self.conditions) > 0
+        if conditions_data is not None and not use_conditions:
+            raise ValueError("conditions_data specified, but S=None or empty.")
+        if conditions_data is None and use_conditions:
+            raise ValueError("S specified, but conditions_data is None.")
 
         if transform_interventions_and_prediction:
             # Check the transform is fitted
@@ -497,21 +514,36 @@ class Models():
         Transformed_lenS = self.get_transformed_length('S')
         Transformed_lenY = self.get_transformed_length('Y')
 
-        # Check inputs are consistent with fitted model
-        def _check_error(a, b, a_name, b_name, dataframe_type):
-            if a != b:
-                raise ValueError(
-                    "{} ({}) must equal the vectorized length of {} in the {} dataframe ({}).".format(
-                        a_name, a, b_name, dataframe_type, b))
+        # Check inputs are consistent with fitted model: in the original space if they are
+        # transformed here, otherwise in the transformed space (the same without a transform)
         if transform_interventions_and_prediction:
-            _check_error(intervention_data.shape[1], self.lenX, 'intervention_data.shape[1]', 'X', 'original')
+            lenX, lenS, space = self.lenX, self.lenS, ""
         else:
-            _check_error(intervention_data.shape[1], Transformed_lenX, "intervention_data.shape[1]", 'X', 'transformed')
+            lenX, lenS = Transformed_lenX, Transformed_lenS
+            space = "" if self.fit_results['fitted_data_transform'] is None else " after the data_transform"
+        def _check_error(a, b, a_name, b_name):
+            # Raises a ValueError if a number of columns differs from the expected one.
+            # Inputs:
+            #   a: the number of columns given (e.g. intervention_data.shape[1]).
+            #   b: the expected number of columns, dim(b_name) in the space checked.
+            #   a_name: how a is described in the message (e.g. 'intervention_data.shape[1]').
+            #   b_name: the node type the columns belong to ('X' or 'S').
+            if a != b:
+                raise ValueError("{} ({}) must be dim({}) = {} (the number of columns of {}{}).".format(
+                    a_name, a, b_name, b, b_name, space))
+        if np.ndim(intervention_data) == 1:
+            # a single intervention
+            _check_error(len(intervention_data), lenX, '1D intervention_data length', 'X')
+            intervention_data = np.reshape(intervention_data, (1, -1))
+        else:
+            _check_error(intervention_data.shape[1], lenX, 'intervention_data.shape[1]', 'X')
         if use_conditions:
-            if transform_interventions_and_prediction:
-                _check_error(conditions_data.shape[1], self.lenS, "conditions_data.shape[1]", 'S', "original")
+            if np.ndim(conditions_data) == 1:
+                # one value of the single S column per intervention
+                _check_error(1, lenS, 'the number of columns of 1D conditions_data', 'S')
+                conditions_data = np.reshape(conditions_data, (-1, 1))
             else:
-                _check_error(conditions_data.shape[1], Transformed_lenS, "conditions_data.shape[1]", 'S', 'transformed')
+                _check_error(conditions_data.shape[1], lenS, 'conditions_data.shape[1]', 'S')
             if conditions_data.shape[0] != intervention_data.shape[0]:
                 raise ValueError("conditions_data.shape[0] must match intervention_data.shape[0].")
 
