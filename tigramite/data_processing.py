@@ -868,6 +868,11 @@ class DataFrame():
         
         if Z is None:
             Z = []
+
+        #the order of the nodes determines the order of the rows of the array, so require lists
+        for name, W in [('X', X), ('Y', Y), ('Z', Z), ('extraZ', extraZ)]:
+            if not isinstance(W, list):
+                raise TypeError("%s must be a list of (var, lag) tuples, got %s." % (name, type(W).__name__))
         
         #assume no overlap here -- should be checked before arguments are passed in.
         all_nodes = X+Y+Z+extraZ

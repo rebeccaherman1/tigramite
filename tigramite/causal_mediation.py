@@ -1082,7 +1082,7 @@ class NaturalEffects_GraphMediation:
         # Validate "blocked mediators" are actually mediators, or find "all"
         all_mediators = blocked_mediators == "all"
         if all_mediators:
-            M = cfx_xy.M
+            M = cfx_xy.listM
             blocked_mediators = data.ReverseLookupMulti(M, "Mediator")
         else:
             M = data[blocked_mediators]
