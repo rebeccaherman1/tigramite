@@ -894,15 +894,15 @@ class DataFrame():
         def warn_duplicates_overlaps(R, X, n, msg):
             if n is not None:
                 if len(R)<len(X):
-                    Warnings.warn(msg.format(n))
+                    warnings.warn(msg.format(n))
         
-        def remove_duplicates(X, n=None):
+        def _remove_duplicates(X, n=None):
             R = list(OrderedDict.fromkeys(X))
             warn_duplicates_overlaps(R, X, n, "Removing input-level duplicates from {}")
             return R
         
         #O, a list of nodes; i.e. X+extraZ
-        def remove_overlaps(X, O, n=None):
+        def _remove_overlaps(X, O, n=None):
             R = [node for node in X if (node not in O)]
             warn_duplicates_overlaps(R, X, n, "Removing input-level overlaps from {}")
             return R
@@ -911,19 +911,19 @@ class DataFrame():
             #remove input-level duplicates within each set of nodes
             #not necessary for Y because it will always be a target, whether causal discovery or effect estimation
             #TODO if happens for X during effect estimation, then how will we pass in data later?!
-            X = remove_duplicates(X, 'x')
-            Z = remove_duplicates(Z, 'z')
-            extraZ = remove_duplicates(extraZ, 'e')
+            X = _remove_duplicates(X, 'x')
+            Z = _remove_duplicates(Z, 'z')
+            extraZ = _remove_duplicates(extraZ, 'e')
             if remove_overlaps: #True for causal discovery
                 #remove input-level overlaps from X and Y if appear in Z -- TODO breaking change!
-                X = remove_overlaps(X, Z)
-                Y = remove_overlaps(Y, Z)
+                X = _remove_overlaps(X, Z)
+                Y = _remove_overlaps(Y, Z)
             else: #for causal effect estimation
                 #remove input-level overlaps...
                 #...from adjustment set if appears in user conditions or X (X is prescribed, and Z may be prescribed)
-                extraZ = remove_overlaps(extraZ, X+Z)
+                extraZ = _remove_overlaps(extraZ, X+Z)
                 #...from user conditions if appears in X
-                Z = remove_overlaps(Z, X, 'user-defined conditioning set')
+                Z = _remove_overlaps(Z, X, 'user-defined conditioning set')
                 #TODO removing Y is a breaking change, but seems good.  
 
         XYZ = X + Y + Z + extraZ

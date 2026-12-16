@@ -132,3 +132,45 @@ def test_construct_array(cstrct_array_params):
     # Test the results
     np.testing.assert_almost_equal(array, expect_array)
     np.testing.assert_almost_equal(xyz, expect_xyz)
+
+
+# REMOVE_DUPLICATES / REMOVE_OVERLAPS FLAGS ####################################
+# Vector variable 2 is the second component of vector variable 0, so the conditions Z
+# share a component with X.
+@pytest.mark.parametrize("remove_duplicates, remove_overlaps, expected_xyz", [
+    (False, False, [0, 0, 1, 2, 3]),  # nothing removed
+    (False, True,  [0, 0, 1, 2, 3]),  # nothing removed (overlaps only removed with duplicates)
+    (True,  True,  [0, 1, 2, 3]),     # causal discovery: the shared component removed from X
+    (True,  False, [0, 0, 1, 3]),     # effect estimation: the shared component removed from Z
+])
+def test_construct_array_duplicate_overlap_flags(remove_duplicates, remove_overlaps, expected_xyz):
+    """Each combination of remove_duplicates and remove_overlaps gives its own rows.
+
+    Inputs: remove_duplicates and remove_overlaps, the flags passed to construct_array;
+    expected_xyz, the node-type code of each row expected in the returned array.
+    """
+    data = np.random.default_rng(0).normal(size=(50, 4))
+    with pytest.warns(UserWarning):
+        dataframe = pp.DataFrame(data, vector_vars={0: [(0, 0), (1, 0)], 1: [(2, 0)],
+                                                    2: [(1, 0)], 3: [(3, 0)]})
+    if remove_duplicates and not remove_overlaps:
+        with pytest.warns(UserWarning, match="Removing input-level overlaps"):
+            _, xyz, _ = dataframe.construct_array(X=[(0, 0)], Y=[(1, 0)], Z=[(2, 0)], extraZ=[(3, 0)],
+                                                  tau_max=0, remove_duplicates=remove_duplicates,
+                                                  remove_overlaps=remove_overlaps)
+    else:
+        _, xyz, _ = dataframe.construct_array(X=[(0, 0)], Y=[(1, 0)], Z=[(2, 0)], extraZ=[(3, 0)],
+                                              tau_max=0, remove_duplicates=remove_duplicates,
+                                              remove_overlaps=remove_overlaps)
+    np.testing.assert_array_equal(xyz, expected_xyz)
+
+def test_construct_array_duplicate_warning():
+    """Two X variables sharing a component give a warning (not an error) when duplicates are removed."""
+    data = np.random.default_rng(0).normal(size=(50, 4))
+    with pytest.warns(UserWarning):
+        dataframe = pp.DataFrame(data, vector_vars={0: [(0, 0), (1, 0)], 1: [(2, 0)],
+                                                    2: [(1, 0)], 3: [(3, 0)]})
+    with pytest.warns(UserWarning, match="Removing input-level duplicates from x"):
+        _, xyz, _ = dataframe.construct_array(X=[(0, 0), (2, 0)], Y=[(1, 0)], Z=[], extraZ=[(3, 0)],
+                                              tau_max=0, remove_duplicates=True, remove_overlaps=False)
+    np.testing.assert_array_equal(xyz, [0, 0, 1, 3])
