@@ -27,6 +27,17 @@ index_names = {'x' : 'X',
                'y' : 'Y',
                'z' : 'S',
                'e' : 'Z'}
+#Reverse of index_names: the code of each name.
+index_name_codes = {name: code for code, name in index_names.items()}
+
+def _get_name_indices(xyz, name):
+    '''Indices of the rows of an array that hold the node type called name (as _get_indices, but by name).
+
+    Inputs:
+        xyz: array with the node-type code of each row (e.g. fit_results['xyz']).
+        name: one of the names in index_names ('X', 'Y', 'S' or 'Z').
+    '''
+    return _get_indices(xyz, index_name_codes[name])
 
 #uses the vector_nodes array to determine indices of data variables that correspond to the ith vector-level (var, lag). 
 def _get_vector_node(vector_nodes, i):
@@ -278,12 +289,12 @@ class Models():
 
         #requires new, transformed xyz matrix
         predictor_indices = []
-        for i in ['x', 'e', 'z']:
-            predictor_indices += _get_indices(xyz, i)
+        for name in ['X', 'Z', 'S']:
+            predictor_indices += _get_name_indices(xyz, name)
         
         #the following arrays in the language of sklearn
         predictor_array = _to_sklearn(array, predictor_indices)
-        target_array = _to_sklearn(array, _get_indices(xyz, 'y'))
+        target_array = _to_sklearn(array, _get_name_indices(xyz, 'Y'))
 
         if predictor_array.size == 0:
             # Just fit default (eg, mean)
@@ -370,11 +381,14 @@ class Models():
                 transform_interventions_and_prediction = False
 
         # Check specs of fitted model
-        def _calc_transformed_length(n):
-            return sum(self.fit_results['xyz']==get_index_code(n))
-        Transformed_lenX = _calc_transformed_length('x')
-        Transformed_lenS = _calc_transformed_length('z')
-        Transformed_lenY = _calc_transformed_length('y')
+        def _calc_transformed_length(name):
+            # Number of rows of the fitted (transformed) array that hold the node type called name.
+            # Input:
+            #   name: one of the names in index_names ('X', 'Y', 'S' or 'Z').
+            return len(_get_name_indices(self.fit_results['xyz'], name))
+        Transformed_lenX = _calc_transformed_length('X')
+        Transformed_lenS = _calc_transformed_length('S')
+        Transformed_lenY = _calc_transformed_length('Y')
 
         # Check inputs are consistent with fitted model
         def _check_error(a, b, a_name, b_name, dataframe_type):
@@ -436,7 +450,7 @@ class Models():
         if len(self.Z) > 0:
             # Extract observational Z from stored array. Already transformed. still in language tigramite, must change to sklearn.
             z_array = _to_sklearn(self.fit_results['observation_array'], 
-                                  _get_indices(self.fit_results['xyz'], 'e'))
+                                  _get_name_indices(self.fit_results['xyz'], 'Z'))
             stack_z_if_nontrivial = lambda intervention_array : np.hstack((intervention_array, z_array))
             Tobs = _get_num_samples(z_array)
         else:
@@ -446,7 +460,7 @@ class Models():
         #   soft interventions
         if intervention_type == 'soft':
             x_array = _to_sklearn(self.fit_results['observation_array'],
-                                  _get_indices(self.fit_results['xyz'], 'x'))
+                                  _get_name_indices(self.fit_results['xyz'], 'X'))
             add_x_if_soft = lambda intervention_array : intervention_array + x_array
             Tobs = max(Tobs, _get_num_samples(x_array))
         else:
@@ -461,7 +475,7 @@ class Models():
         #TODO want to understand connection between s_array and conditions_data!
         if use_conditions:
             s_array = _to_sklearn(self.fit_results['observation_array'], 
-                                  _get_indices(self.fit_results['xyz'], 'z'))
+                                  _get_name_indices(self.fit_results['xyz'], 'S'))
             stack_conditions_if_used = lambda intervention_array, index : np.hstack(
                 (intervention_array, reshape_for_obs(conditions_data[index], Transformed_lenS))
             )
