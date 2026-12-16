@@ -854,14 +854,11 @@ class CausalEffects(Graphs):
         If return_further_pred_results = True, then a tuple is returned.
         """
 
-        def get_vectorized_length(W):
-            return sum([len(self.dataframe.vector_vars[w[0]]) for w in W])
-
         # lenX = len(self.listX)
         # lenS = len(self.listS)
 
-        lenX = get_vectorized_length(self.listX)
-        lenS = get_vectorized_length(self.listS)
+        lenX = self.model.get_vectorized_length('X')
+        lenS = self.model.get_vectorized_length('S')
 
         if len(intervention_data.shape) < 2:
             if intervention_data.shape[0] != lenX:
@@ -1280,9 +1277,6 @@ class CausalEffects(Graphs):
 
         if method not in valid_methods:
             raise ValueError("method must be one of %s" % str(valid_methods))
-
-        # def get_vectorized_length(W):
-        #     return sum([len(self.dataframe.vector_vars[w[0]]) for w in W])
 
         lenX = len(self.listX)
         lenS = len(self.listS)

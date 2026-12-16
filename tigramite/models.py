@@ -125,6 +125,121 @@ class Models():
     #returns a list of the length of each vector identified as a (var, lag) pair in list W
     def get_vectorized_lengths(self, W):
         return [self.dataframe.vector_lengths[w[0]] for w in W]   
+
+    def get_vectorized_length(self, name):
+        """Returns the number of columns of a node type in the dataframe.
+
+        This is the length before any data_transform (see get_transformed_length
+        for the length after it). Only available once the node types are set by
+        get_general_fitted_model.
+
+        Parameters
+        ----------
+        name : {'X', 'Y', 'S', 'Z'}
+            Node type, as named in index_names: intervention variables (X),
+            target variables (Y), conditions (S) or the adjustment set (Z).
+
+        Returns
+        -------
+        int
+            Sum of get_vectorized_lengths over the variables of that node type.
+        """
+        return sum(self.get_vectorized_lengths(self._get_nodes(name)))
+
+    def _get_nodes(self, name):
+        """Returns the list of (var, lag) pairs of a node type.
+
+        Parameters
+        ----------
+        name : {'X', 'Y', 'S', 'Z'}
+            Node type, as named in index_names: intervention variables (X),
+            target variables (Y), conditions (S) or the adjustment set (Z).
+
+        Returns
+        -------
+        list of tuples
+            self.X, self.Y, self.conditions or self.Z.
+        """
+        if not hasattr(self, 'X'):
+            raise ValueError("The node types are only set by get_general_fitted_model.")
+        return {'X': self.X, 'Y': self.Y, 'S': self.conditions, 'Z': self.Z}[name]
+
+    def get_transformed_length(self, name):
+        """Returns the number of columns of a node type in the fitted array.
+
+        This is the length after the data_transform, which can differ from the
+        original vectorized length for transforms that change the number of
+        columns (e.g. PCA). Without such a transform, both are equal. Only
+        available after fitting, since it reads fit_results['xyz'].
+
+        Parameters
+        ----------
+        name : {'X', 'Y', 'S', 'Z'}
+            Node type, as named in index_names: intervention variables (X),
+            target variables (Y), conditions (S) or the adjustment set (Z).
+
+        Returns
+        -------
+        int
+            Number of columns of that node type in the fitted array.
+        """
+        if self.fit_results is None:
+            raise ValueError("Model not yet fitted.")
+        return len(_get_name_indices(self.fit_results['xyz'], name))
+
+    def get_transformed_lengths(self, W):
+        """Returns the number of columns of each (var, lag) in W in the fitted array.
+
+        Counterpart of get_vectorized_lengths after the data_transform: for
+        transforms that change the number of columns (e.g. PCA), this is the
+        width of each variable after its transform. Not used by tigramite
+        itself; provided for convenience, e.g. to build intervention_data or
+        conditions_data in the transformed space, for predictions with
+        transform_interventions_and_prediction=False. Only available after
+        fitting.
+
+        Only available with transform_by_vector=True. Otherwise each node type
+        (X, Y, S, Z) has one transform for all its variables, so the columns
+        after the transform belong to the node type, not to single variables:
+        use get_transformed_length for the width of a node type (or, for
+        transforms that keep each column, get_vectorized_lengths).
+
+        Parameters
+        ----------
+        W : list of tuples
+            Variables as (var, lag) pairs, e.g. self.X.
+
+        Returns
+        -------
+        list of int
+            Number of columns of each variable in W, in the order of W.
+        """
+        if self.fit_results is None:
+            raise ValueError("Model not yet fitted.")
+        if not self.transform_by_vector:
+            raise ValueError("Widths per variable after the transform are only defined with "
+                             "transform_by_vector=True; use get_transformed_length(name) for the "
+                             "width of a node type ('X', 'Y', 'S' or 'Z').")
+        return [len(_get_vector_node(self.fit_results['vector_nodes'], self._get_node_index(w))) for w in W]
+
+    def _get_node_index(self, varlag):
+        """Returns the index of a (var, lag) in fit_results['node_dict'], as used in
+        fit_results['vector_nodes'].
+
+        Parameters
+        ----------
+        varlag : tuple
+            A (var, lag) pair passed to the fit, e.g. an element of self.Y.
+
+        Returns
+        -------
+        int
+            Its key in fit_results['node_dict'].
+        """
+        for i, node in self.fit_results['node_dict'].items():
+            if node == varlag:
+                return i
+        raise ValueError("%s was not part of the fitted model." % str(varlag))
     
     #selects variables from `array` using indices I and fits sklearn object to the selected variables,
     #Returns tuple with fitted transform and transformed data. Maintains language of computational efficiency
@@ -196,11 +311,8 @@ class Models():
         self.Y = Y
         self.conditions = conditions
         
-        def get_vectorized_length(W):
-            return sum(self.get_vectorized_lengths(W))
-        
-        self.lenX = get_vectorized_length(self.X)
-        self.lenS = get_vectorized_length(self.conditions)
+        self.lenX = self.get_vectorized_length('X')
+        self.lenS = self.get_vectorized_length('S')
 
         self.cut_off = cut_off
 
@@ -381,14 +493,9 @@ class Models():
                 transform_interventions_and_prediction = False
 
         # Check specs of fitted model
-        def _calc_transformed_length(name):
-            # Number of rows of the fitted (transformed) array that hold the node type called name.
-            # Input:
-            #   name: one of the names in index_names ('X', 'Y', 'S' or 'Z').
-            return len(_get_name_indices(self.fit_results['xyz'], name))
-        Transformed_lenX = _calc_transformed_length('X')
-        Transformed_lenS = _calc_transformed_length('S')
-        Transformed_lenY = _calc_transformed_length('Y')
+        Transformed_lenX = self.get_transformed_length('X')
+        Transformed_lenS = self.get_transformed_length('S')
+        Transformed_lenY = self.get_transformed_length('Y')
 
         # Check inputs are consistent with fitted model
         def _check_error(a, b, a_name, b_name, dataframe_type):
@@ -424,11 +531,32 @@ class Models():
             else: 
                 data = T.transform(X=data)
             return data
-        def get_index_dict(W):
+        def get_index_dict(W, transformed=False):
+            # Columns of each variable in data whose columns hold the variables of W, in the
+            # order of W, each as one block of its width.
+            # Inputs:
+            #   W: list of (var, lag) pairs (e.g. self.X, or self.Y).
+            #   transformed: if False, widths in the original space (get_vectorized_lengths, e.g.
+            #       for intervention_data); if True, widths after the data_transform
+            #       (get_transformed_lengths, e.g. for a prediction before its inverse transform).
+            # Returns: dict mapping each (var, lag) in W to the list of its column positions.
             key_func = lambda x: W[x]
-            return self.dataframe.make_vector_node_dict(self.get_vectorized_lengths(W), include_lag=False, key_func = key_func)
+            lengths = self.get_transformed_lengths(W) if transformed else self.get_vectorized_lengths(W)
+            return self.dataframe.make_vector_node_dict(lengths, include_lag=False, key_func = key_func)
         def vector_transform(fitted_data_transform, node_list, data, inverse=False):
-            lengths = get_index_dict(node_list)
+            # Applies each variable's own fitted transform (or its inverse) to that variable's
+            # columns of data, and joins the results in the order of node_list.
+            # Inputs:
+            #   fitted_data_transform: dict mapping (var, lag) to its fitted sklearn transform
+            #       (self.fitted_data_transform).
+            #   node_list: list of (var, lag) pairs whose columns make up data, in that order
+            #       (e.g. self.X for interventions, self.Y for predictions).
+            #   data: array of shape (n_samples, n_columns): in the original space when
+            #       transforming, in the transformed space when inverting (e.g. a prediction);
+            #       the widths can differ, e.g. for PCA.
+            #   inverse: if True, apply the inverse transform instead.
+            # Returns: array of shape (n_samples, n_columns after the (inverse) transform).
+            lengths = get_index_dict(node_list, transformed=inverse)
             data_list = []
             for varlag in node_list:
                 data_list += [list_transform(fitted_data_transform[varlag], data, I=lengths[varlag], inverse=inverse)]
@@ -532,8 +660,11 @@ class Models():
                     #X=conditions_data[index].reshape(1, self.lenS), **pred_params)   # was conditions_data before
 
             if transform_interventions_and_prediction:
+                # no squeeze here: with a single observation (Tobs == 1) it would turn the
+                # (1, n_columns) prediction into (n_columns,), and the aggregation over axis 0
+                # below would then average over the Y columns instead of over samples
                 predicted_vals = transform_func(fitted_data_transform, Y_in, 
-                                                predicted_vals, inverse=True).squeeze() #TODO didn't use squeeze when transforming by vector?
+                                                predicted_vals, inverse=True)
 
             #(n interventions, n variables), whether transform_interventions_and_prediction is True or False
             pred_dict[index] = predicted_vals

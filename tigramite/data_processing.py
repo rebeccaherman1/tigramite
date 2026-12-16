@@ -492,6 +492,35 @@ class DataFrame():
         self.bootstrap = None
         
     def make_vector_node_dict(self, vector_lengths, include_lag=True, key_func=None):
+        """Assigns consecutive blocks of columns to variables, given their widths.
+
+        Variable i gets the next vector_lengths[i] columns, starting after the
+        columns of the variables before it. For example, vector_lengths [2, 1, 3]
+        gives the columns [0, 1], [2] and [3, 4, 5].
+
+        Used to build vector_vars from a list of widths (see __init__), and to
+        find each variable's columns in data whose columns hold several
+        variables one after the other, e.g. intervention_data or a prediction.
+
+        Parameters
+        ----------
+        vector_lengths : list of int
+            Width (number of columns) of each variable, in the order of the
+            columns.
+        include_lag : bool, optional (default: True)
+            If True, each column is given as a (column, 0) pair, the format of
+            vector_vars (components at lag 0). If False, as a plain column index.
+        key_func : function, optional (default: None)
+            Maps a variable's position i in vector_lengths to its key in the
+            returned dict; e.g. lambda i: W[i] chooses the i-th element of some
+            iterable W. If None, the key is i.
+
+        Returns
+        -------
+        dict
+            Maps each variable's key to the list of its columns, as indices or
+            as (column, 0) pairs (see include_lag).
+        """
         if key_func is None:
             key_func = lambda x: x
         d = {key_func(i): [int(x+np.sum(vector_lengths[:i])) for x in range(vector_lengths[i])] for i in range(len(vector_lengths))}
