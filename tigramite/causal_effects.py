@@ -1162,12 +1162,16 @@ class CausalEffects(Graphs):
         ----------
         intervention_data : numpy array
             Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            The prediction is the effect relative to do(X=0), so pass the change in X of
+            interest (or anomalies, if X is an anomaly).
         pred_params : dict, optional
             Optional parameters passed on to sklearn prediction function.
 
         Returns
         -------
         Results from prediction: an array of shape  (n_interventions, len(Y)).
+        This is the linear effect (path coefficients times do(X) values, without
+        intercept), so it is zero if there is no causal path from X to Y.
         """
 
         self._check_fitted('wright')
