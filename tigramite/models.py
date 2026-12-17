@@ -43,6 +43,52 @@ def _get_name_indices(xyz, name):
 def _get_vector_node(vector_nodes, i):
     return _where(vector_nodes,i)
 
+def _check_n_columns(a, b, a_name, b_name, space=""):
+    """Raises a ValueError if a number of columns differs from the expected one.
+
+    Inputs:
+        a: the number of columns given (e.g. intervention_data.shape[1]).
+        b: the expected number of columns, dim(b_name) in the space checked.
+        a_name: how a is described in the message (e.g. 'intervention_data.shape[1]').
+        b_name: the node type the columns belong to ('X' or 'S').
+        space: text added after the node type to name the space checked, e.g.
+            " after the data_transform"; empty for the dataframe's columns.
+    """
+    if a != b:
+        raise ValueError("{} ({}) must be dim({}) = {} (the number of columns of {}{}).".format(
+            a_name, a, b_name, b, b_name, space))
+
+def _prepare_input_data(data, n_columns, data_name, node_name, space="", check_width=True,
+                        one_d='row'):
+    """Returns intervention_data or conditions_data as a 2D array of shape
+    (n_interventions, n_columns), and checks its number of columns.
+
+    Inputs:
+        data: array of shape (n_interventions, n_columns), or 1D (see one_d).
+        n_columns: the expected number of columns, dim(node_name) in the space checked.
+        data_name: name of data in error messages, e.g. 'intervention_data'.
+        node_name: the node type the columns belong to ('X' or 'S').
+        space: text naming the space checked, passed to _check_n_columns.
+        check_width: if False, the number of columns is not checked (e.g. when X is not
+            a predictor and only the number of interventions is used).
+        one_d: meaning of a 1D array: 'row', a single intervention (length n_columns;
+            used for intervention_data), or 'column', one value per intervention of the
+            single column (only if n_columns = 1; used for conditions_data).
+    """
+    if np.ndim(data) == 1:
+        if one_d == 'row':
+            # a single intervention
+            if check_width:
+                _check_n_columns(len(data), n_columns, '1D %s length' % data_name, node_name, space)
+            return np.reshape(data, (1, -1))
+        # one value of the single column per intervention
+        if check_width:
+            _check_n_columns(1, n_columns, 'the number of columns of 1D %s' % data_name, node_name, space)
+        return np.reshape(data, (-1, 1))
+    if check_width:
+        _check_n_columns(data.shape[1], n_columns, '%s.shape[1]' % data_name, node_name, space)
+    return data
+
 class _EmptyPredictorModel:
     '''Stands in for a sklearn model when there are no predictors: fits a single
     value of the target (e.g. its mean) and predicts it for every sample.
@@ -553,23 +599,8 @@ class Models():
         else:
             lenX, lenS = Transformed_lenX, Transformed_lenS
             space = "" if self.fit_results['fitted_data_transform'] is None else " after the data_transform"
-        def _check_error(a, b, a_name, b_name):
-            # Raises a ValueError if a number of columns differs from the expected one.
-            # Inputs:
-            #   a: the number of columns given (e.g. intervention_data.shape[1]).
-            #   b: the expected number of columns, dim(b_name) in the space checked.
-            #   a_name: how a is described in the message (e.g. 'intervention_data.shape[1]').
-            #   b_name: the node type the columns belong to ('X' or 'S').
-            if a != b:
-                raise ValueError("{} ({}) must be dim({}) = {} (the number of columns of {}{}).".format(
-                    a_name, a, b_name, b, b_name, space))
-        if np.ndim(intervention_data) == 1:
-            # a single intervention
-            if self.X_as_predictor:
-                _check_error(len(intervention_data), lenX, '1D intervention_data length', 'X')
-            intervention_data = np.reshape(intervention_data, (1, -1))
-        elif self.X_as_predictor:
-            _check_error(intervention_data.shape[1], lenX, 'intervention_data.shape[1]', 'X')
+        intervention_data = _prepare_input_data(intervention_data, lenX, 'intervention_data', 'X',
+                                                space, check_width=self.X_as_predictor)
         if not self.X_as_predictor:
             # X is not a predictor (see get_general_fitted_model): only the number of
             # interventions is used, not their values
@@ -577,12 +608,8 @@ class Models():
             # a 'soft' intervention adds the observed X values, but X is not in the data
             intervention_type = 'hard'
         if use_conditions:
-            if np.ndim(conditions_data) == 1:
-                # one value of the single S column per intervention
-                _check_error(1, lenS, 'the number of columns of 1D conditions_data', 'S')
-                conditions_data = np.reshape(conditions_data, (-1, 1))
-            else:
-                _check_error(conditions_data.shape[1], lenS, 'conditions_data.shape[1]', 'S')
+            conditions_data = _prepare_input_data(conditions_data, lenS, 'conditions_data', 'S',
+                                                  space, one_d='column')
             if conditions_data.shape[0] != intervention_data.shape[0]:
                 raise ValueError("conditions_data.shape[0] must match intervention_data.shape[0].")
 

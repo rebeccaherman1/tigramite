@@ -9,7 +9,7 @@ import math
 import itertools
 from copy import deepcopy
 from collections import defaultdict
-from tigramite.models import Models
+from tigramite.models import Models, _prepare_input_data
 from tigramite.graphs import Graphs
 import struct
 
@@ -1162,6 +1162,7 @@ class CausalEffects(Graphs):
         ----------
         intervention_data : numpy array
             Numpy array of shape (n_interventions, len(X)) that contains the do(X) values.
+            A 1D array of length len(X) is a single intervention.
             The prediction is the effect relative to do(X=0), so pass the change in X of
             interest (or anomalies, if X is an anomaly).
         pred_params : dict, optional
@@ -1179,8 +1180,8 @@ class CausalEffects(Graphs):
         lenX = len(self.listX)
         lenY = len(self.listY)
 
-        if intervention_data.shape[1] != lenX:
-            raise ValueError("intervention_data.shape[1] must be len(X).")
+        # no vector variables here (see fit_wright_effect), so dim(X) = len(X)
+        intervention_data = _prepare_input_data(intervention_data, lenX, 'intervention_data', 'X')
 
         if self.no_causal_path:
             if self.verbosity > 0:
