@@ -43,6 +43,36 @@ def _get_name_indices(xyz, name):
 def _get_vector_node(vector_nodes, i):
     return _where(vector_nodes,i)
 
+class _EmptyPredictorModel:
+    '''Stands in for a sklearn model when there are no predictors: fits a single
+    value of the target (e.g. its mean) and predicts it for every sample.
+
+    Inputs:
+        empty_predictors_function: function applied to the target to fit it, e.g. np.mean;
+            called with axis=0 for a target with several columns.
+    '''
+    def __init__(self, empty_predictors_function):
+        self.empty_predictors_function = empty_predictors_function
+
+    def fit(self, X, y):
+        '''Inputs:
+            X: predictor array of shape (n_samples, 0); not used.
+            y: target array of shape (n_samples,) or (n_samples, n_columns).
+        '''
+        if y.ndim == 1:
+            self.result = self.empty_predictors_function(y)
+        else:
+            self.result = self.empty_predictors_function(y, axis=0)
+
+    def predict(self, X):
+        '''One prediction per sample, as a fitted sklearn model returns: shape
+        (n_samples,) for a target with one dimension, else (n_samples, n_columns).
+
+        Inputs:
+            X: predictor array of shape (n_samples, 0); only its number of rows is used.
+        '''
+        return self.result * np.ones((len(X),) + np.shape(self.result))
+
 #returns index_code corresponding to the ith vector-level node, using the vector_nodes array and the xyz array
 def _get_xyz_from_vector_node(vector_nodes, xyz, i):
     return xyz[_get_vector_node(vector_nodes, i)[0]]
@@ -261,7 +291,8 @@ class Models():
                 tau_max=None,
                 cut_off='max_lag_or_tau_max',
                 empty_predictors_function=np.mean,
-                return_data=False): #it's possible this should be a model definition issue not a function call parameter
+                return_data=False, #it's possible this should be a model definition issue not a function call parameter
+                X_as_predictor=True):
         """Fit time series model.
 
         For each variable in selected_variables, the sklearn model is fitted
@@ -287,6 +318,14 @@ class Models():
             Function to apply to y if no predictors are given.
         return_data : bool, optional (default: False)
             Whether to save the data array.
+        X_as_predictor : bool, optional (default: True)
+            If False, X is not used as a predictor, and not even taken into the
+            data (so its lags and missing values do not remove samples): Y is
+            fitted on Z and the conditions only, or with neither, by
+            empty_predictors_function (e.g. the mean of Y). Predictions then
+            do not depend on the values of intervention_data, only on its
+            number of rows. Used by CausalEffects when there is no causal path
+            from X to Y.
 
         Returns
         -------
@@ -310,6 +349,7 @@ class Models():
         self.X = X
         self.Y = Y
         self.conditions = conditions
+        self.X_as_predictor = X_as_predictor
         
         self.lenX = self.get_vectorized_length('X')
         self.lenS = self.get_vectorized_length('S')
@@ -333,7 +373,7 @@ class Models():
 
         # Construct array of shape (var, time)
         array, xyz, vector_nodes, node_dict, _ = \
-            self.dataframe.construct_array(X=self.X, Y=self.Y,  
+            self.dataframe.construct_array(X=self.X if self.X_as_predictor else [], Y=self.Y,  
                                            Z=self.conditions,
                                            extraZ=self.Z,
                                            tau_max=self.tau_max,
@@ -410,15 +450,7 @@ class Models():
 
         if predictor_array.size == 0:
             # Just fit default (eg, mean)
-            class EmptyPredictorModel:
-                def fit(self, X, y):
-                    if y.ndim == 1:
-                        self.result = empty_predictors_function(y)
-                    else:
-                        self.result = empty_predictors_function(y, axis=0)
-                def predict(self, X):
-                    return self.result
-            a_model = EmptyPredictorModel()
+            a_model = _EmptyPredictorModel(empty_predictors_function)
         
         a_model.fit(X=predictor_array, y=target_array)
         
@@ -533,10 +565,17 @@ class Models():
                     a_name, a, b_name, b, b_name, space))
         if np.ndim(intervention_data) == 1:
             # a single intervention
-            _check_error(len(intervention_data), lenX, '1D intervention_data length', 'X')
+            if self.X_as_predictor:
+                _check_error(len(intervention_data), lenX, '1D intervention_data length', 'X')
             intervention_data = np.reshape(intervention_data, (1, -1))
-        else:
+        elif self.X_as_predictor:
             _check_error(intervention_data.shape[1], lenX, 'intervention_data.shape[1]', 'X')
+        if not self.X_as_predictor:
+            # X is not a predictor (see get_general_fitted_model): only the number of
+            # interventions is used, not their values
+            intervention_data = np.zeros((intervention_data.shape[0], 0))
+            # a 'soft' intervention adds the observed X values, but X is not in the data
+            intervention_type = 'hard'
         if use_conditions:
             if np.ndim(conditions_data) == 1:
                 # one value of the single S column per intervention
@@ -599,7 +638,8 @@ class Models():
             (transform_func, X_in, S_in, Y_in) = (vector_transform, self.X, self.conditions, self.Y) if self.transform_by_vector \
                                            else (xyz_transform, 'X', 'S', 'Y')
             #still in language of tigramite (unsure about original)
-            intervention_data = transform_func(fitted_data_transform, X_in, intervention_data)
+            if self.X_as_predictor:
+                intervention_data = transform_func(fitted_data_transform, X_in, intervention_data)
             if use_conditions:
                 conditions_data = transform_func(fitted_data_transform, S_in, conditions_data)
 
@@ -823,12 +863,7 @@ class Models():
                 a_model.fit(X=array[2:].T, y=array[1])
             else:
                 # Just fit default (eg, mean)
-                class EmptyPredictorModel:
-                    def fit(self, X, y):
-                        self.result = empty_predictors_function(y)
-                    def predict(self, X):
-                        return self.result
-                a_model = EmptyPredictorModel()
+                a_model = _EmptyPredictorModel(empty_predictors_function)
                 # a_model = empty_predictors_model(array[1])
                 a_model.fit(X=array[2:].T, y=array[1])
 
@@ -960,12 +995,6 @@ class Models():
             # Run the predictor
             predicted = self.fit_results[target]['model'].predict(
                 X=test_array[2:].T, **pred_params)
-
-            if test_array[2:].size == 0:
-                # If there are no predictors, return the value of 
-                # empty_predictors_function, which is np.mean 
-                # and expand to the test array length
-                predicted = predicted * np.ones(test_array.shape[1])
 
             pred_list.append(predicted)
 
@@ -2384,12 +2413,6 @@ class Prediction(Models, PCMCI):
             # Run the predictor
             predicted = self.fitted_model[target]['model'].predict(
                 X=test_array[2:].T, **pred_params)
-
-            if test_array[2:].size == 0:
-                # If there are no predictors, return the value of 
-                # empty_predictors_function, which is np.mean 
-                # and expand to the test array length
-                predicted = predicted * np.ones(test_array.shape[1])
 
             pred_list.append(predicted)
 

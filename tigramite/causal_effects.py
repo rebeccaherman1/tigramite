@@ -767,6 +767,13 @@ class CausalEffects(Graphs):
         """Returns a fitted model for the total causal effect of X on Y 
            conditional on S.
 
+        Without a causal path from X to Y, E[Y | do(X=x), S=s] = E[Y | S=s] does
+        not depend on x: the model is then fitted without X as a predictor and
+        without an adjustment set, i.e. a regression of Y on S, or without S the
+        mean of Y (see Models.get_general_fitted_model, X_as_predictor). The
+        data_transform, mask and missing values are handled as with a causal path,
+        and samples are only cut off for the lags of Y and S.
+
         Parameters
         ----------
         dataframe : data object
@@ -812,12 +819,6 @@ class CausalEffects(Graphs):
         # records which fit method was used last; set again only when this fit succeeds
         self.fitted_method = None
 
-        if self.no_causal_path:
-            if self.verbosity > 0:
-                print("No causal path from X to Y exists.")
-            self.fitted_method = 'total'
-            return self
-
         self.conditional_estimator = conditional_estimator
 
         # if self.dataframe.has_vector_data:
@@ -826,24 +827,32 @@ class CausalEffects(Graphs):
         #                      " Note, however, that this requires assuming a graph at the level "
         #                      "of the components of X, Y, S, ...")
 
-        #constructed sets are truly sets and have no duplicates or unwanted overlaps
-        if adjustment_set == 'optimal':
-            # Check optimality and use either optimal or colliders_only set
-            adjustment_set = self.get_optimal_set()
-        elif adjustment_set == 'colliders_minimized_optimal':
-            adjustment_set = self.get_optimal_set(minimize='colliders_only')
-        elif adjustment_set == 'minimized_optimal':
-            adjustment_set = self.get_optimal_set(minimize=True)
+        if self.no_causal_path:
+            # E[Y | do(X=x), S=s] = E[Y | S=s] does not depend on x: the model below is fitted
+            # with X not as a predictor and without an adjustment set, i.e. Y on the conditions
+            # S, or without S the mean of Y
+            if self.verbosity > 0:
+                print("No causal path from X to Y exists.")
+            adjustment_set = []
         else:
-            if len(set(adjustment_set)) < len(adjustment_set):
-                raise ValueError("Chosen adjustment_set has duplicates.")
-            if len(set(adjustment_set+self.listX+self.listY)) < (len(adjustment_set)+len(self.X)+len(self.Y)):
-                raise ValueError("Chosen adjustment set overlaps with X and/or Y.")
-            if ignore_identifiability is False and self._check_validity(adjustment_set) is False:
-                raise ValueError("Chosen adjustment_set is not valid.")
+            #constructed sets are truly sets and have no duplicates or unwanted overlaps
+            if adjustment_set == 'optimal':
+                # Check optimality and use either optimal or colliders_only set
+                adjustment_set = self.get_optimal_set()
+            elif adjustment_set == 'colliders_minimized_optimal':
+                adjustment_set = self.get_optimal_set(minimize='colliders_only')
+            elif adjustment_set == 'minimized_optimal':
+                adjustment_set = self.get_optimal_set(minimize=True)
+            else:
+                if len(set(adjustment_set)) < len(adjustment_set):
+                    raise ValueError("Chosen adjustment_set has duplicates.")
+                if len(set(adjustment_set+self.listX+self.listY)) < (len(adjustment_set)+len(self.X)+len(self.Y)):
+                    raise ValueError("Chosen adjustment set overlaps with X and/or Y.")
+                if ignore_identifiability is False and self._check_validity(adjustment_set) is False:
+                    raise ValueError("Chosen adjustment_set is not valid.")
 
-        if adjustment_set is False:
-            raise ValueError("Causal effect not identifiable via adjustment.")
+            if adjustment_set is False:
+                raise ValueError("Causal effect not identifiable via adjustment.")
 
         self.adjustment_set = adjustment_set
 
@@ -862,8 +871,11 @@ class CausalEffects(Graphs):
                 Y=self.listY, X=self.listX, Z=list(self.adjustment_set),
                 conditions=self.listS,
                 tau_max=self.tau_max,
-                cut_off='tau_max',
-                return_data=False)
+                # without a causal path, X is not in the data (see X_as_predictor), and only the
+                # lags of the nodes in the data decide how many samples are cut off
+                cut_off='max_lag' if self.no_causal_path else 'tau_max',
+                return_data=False,
+                X_as_predictor=not self.no_causal_path)
 
         self.fitted_method = 'total'
         return self
@@ -916,14 +928,13 @@ class CausalEffects(Graphs):
         -------
         Results from prediction: an array of shape  (n_interventions, dim(Y)).
         If return_further_pred_results = True, then a tuple is returned.
+        Without a causal path from X to Y, the prediction does not depend on the
+        values of intervention_data: it is the mean of Y, or with conditions S
+        the regression of Y on S evaluated at conditions_data (see
+        fit_total_effect).
         """
 
         self._check_fitted('total')
-
-        if self.no_causal_path:
-            if self.verbosity > 0:
-                print("No causal path from X to Y exists.")
-            return np.zeros((len(intervention_data), len(self.listY)))
 
         effect = self.model.get_general_prediction(
             intervention_data=intervention_data,
