@@ -888,6 +888,7 @@ class CausalEffects(Graphs):
         aggregation_func=np.mean,
         transform_interventions_and_prediction=False,
         intervention_type='hard',
+        as_cube=False,
         ):
         """Predict effect of intervention with fitted model.
 
@@ -914,6 +915,9 @@ class CausalEffects(Graphs):
             the entire results can be returned.
         aggregation_func : callable
             Callable applied to output of 'predict'. Default is 'np.mean'.
+            It is called with axis=0 (the samples). It may also return several
+            values per Y column (e.g. all samples, or quantiles), as long as the Y
+            columns are along its last axis; see as_cube.
         transform_interventions_and_prediction : bool (default: False)
             Whether to apply the data_transform to intervention_data and conditions_data
             and its inverse to the prediction results. If False and a data_transform was
@@ -923,11 +927,16 @@ class CausalEffects(Graphs):
         intervention_type : {'hard', 'soft'}
             Specify whether intervention is 'hard' (set value) or 'soft' 
             (add value to observed data).
+        as_cube : bool (default: False)
+            If True, return the prediction as iris cube(s) on the grid of each Y variable
+            (needs a dataframe that can build cubes, e.g. GriddedDataFrame.from_cubes).
+            See Models.get_general_prediction for the details.
         
         Returns
         -------
-        Results from prediction: an array of shape  (n_interventions, dim(Y)).
-        If return_further_pred_results = True, then a tuple is returned.
+        Results from prediction: an array of shape  (n_interventions, dim(Y)), or with
+        as_cube=True the cube(s) described there. If return_further_pred_results = True,
+        then a tuple is returned (with as_cube=True: the cube(s) and the further results).
         Without a causal path from X to Y, the prediction does not depend on the
         values of intervention_data: it is the mean of Y, or with conditions S
         the regression of Y on S evaluated at conditions_data (see
@@ -943,7 +952,8 @@ class CausalEffects(Graphs):
             return_further_pred_results=return_further_pred_results,
             transform_interventions_and_prediction=transform_interventions_and_prediction,
             aggregation_func=aggregation_func,
-            intervention_type=intervention_type,) 
+            intervention_type=intervention_type,
+            as_cube=as_cube,) 
 
         return effect
 
