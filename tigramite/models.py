@@ -629,7 +629,7 @@ class Models():
         #   making copies of intervention values to match observational distribution
         def reshape_for_obs(arr, len_vars, num_samples=Tobs):
             #rehape makes size a lenth-2 tuple rather than length-1.
-            return arr.reshape(1, len_vars) * np.ones((Tobs, len_vars))
+            return arr.reshape(1, len_vars) * np.ones((num_samples, len_vars))
 
         #   user-specified conditions
         #TODO want to understand connection between s_array and conditions_data!
