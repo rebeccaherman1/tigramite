@@ -414,12 +414,7 @@ class DataFrame():
                 self.vector_vars = vector_vars
                 self.vector_lengths = np.array([len(self.vector_vars[k]) for k in self.vector_vars.keys()])
             elif isinstance(vector_vars, list):
-                if not all(isinstance(n, int) for n in vector_vars):
-                    t = next(type(x) for x in vector_vars if not isinstance(x, int))
-                    raise TypeError("vector_vars does not accept a list of {}; please input a dictionary or a list of integers.".format(t))
-                svl=sum(vector_vars)
-                if svl!=self.Ndata:
-                    raise ValueError("VECTOR_LENGTHS don't span the dataset, covering only {} of {} input variables".format(svl, self.Ndata))
+                self._check_vector_lengths(vector_vars, self.Ndata)
                 self.vector_lengths = np.array(vector_vars)
                 self.vector_vars = self.make_vector_node_dict(vector_vars)
             else:
@@ -491,6 +486,24 @@ class DataFrame():
         # bootstrap random draw can be set here
         self.bootstrap = None
         
+    @staticmethod
+    def _check_vector_lengths(vector_vars, Ndata):
+        """Checks a list of vector lengths: integers that together span the dataset.
+
+        Parameters
+        ----------
+        vector_vars : list
+            Length of each vector variable, in order.
+        Ndata : int
+            Number of input variables (columns) in the data.
+        """
+        if not all(isinstance(n, int) for n in vector_vars):
+            t = next(type(x) for x in vector_vars if not isinstance(x, int))
+            raise TypeError("vector_vars does not accept a list of {}; please input a dictionary or a list of integers.".format(t))
+        svl=sum(vector_vars)
+        if svl!=Ndata:
+            raise ValueError("VECTOR_LENGTHS don't span the dataset, covering only {} of {} input variables".format(svl, Ndata))
+
     def make_vector_node_dict(self, vector_lengths, include_lag=True, key_func=None):
         """Assigns consecutive blocks of columns to variables, given their widths.
 
