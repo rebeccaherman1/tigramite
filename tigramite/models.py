@@ -89,6 +89,25 @@ def _prepare_input_data(data, n_columns, data_name, node_name, space="", check_w
         _check_n_columns(data.shape[1], n_columns, '%s.shape[1]' % data_name, node_name, space)
     return data
 
+def _input_columns(dataframe, W):
+    """Returns the input column (index, lag) behind each column of the data of W, in order:
+    each variable's columns in dataframe.vector_vars, shifted by the variable's lag.
+
+    Inputs:
+        dataframe: the tigramite DataFrame.
+        W: list of (var, lag) pairs (e.g. self.X).
+    """
+    return [(c, l + lag) for var, lag in W for c, l in dataframe.vector_vars[var]]
+
+def _shared_columns(columns):
+    """Returns the input columns that appear more than once in columns, i.e. that two
+    variables share, in order of first appearance.
+
+    Inputs:
+        columns: list of input columns (index, lag), as returned by _input_columns.
+    """
+    return [c for c in OrderedDict.fromkeys(columns) if columns.count(c) > 1]
+
 class _EmptyPredictorModel:
     '''Stands in for a sklearn model when there are no predictors: fits a single
     value of the target (e.g. its mean) and predicts it for every sample.
@@ -481,6 +500,34 @@ class Models():
                 xyz = np.array(xyz_list)
                 vector_nodes = np.array(vector_node_list)
 
+        # Input columns shared by two variables of a predictor node type (DataFrame warns about
+        # these when it is built) are useful only with a data_transform that reduces each
+        # variable's dimension: otherwise they are removed, or kept as collinear predictors
+        data_names = {'X': 'intervention_data', 'S': 'conditions_data'}
+        for name in ['X', 'S', 'Z']:
+            if name == 'X' and not self.X_as_predictor:
+                continue
+            columns = _input_columns(self.dataframe, self._get_nodes(name))  # one per column of the data
+            shared = _shared_columns(columns)
+            if not shared:
+                continue
+            if not self.transform_by_vector:
+                # construct_array kept each shared column once; Z is never given by the user
+                if name != 'Z':
+                    warnings.warn("%s variables share the input columns (index, lag) %s. With "
+                                  "transform_by_vector=False each is kept once, so %s must give one "
+                                  "value per distinct input column (%d columns, in order of first "
+                                  "appearance), not one per column of each variable (%d). Use a "
+                                  "data_transform that reduces each variable's dimension (e.g. PCA) "
+                                  "with transform_by_vector=True to keep the variables' own columns."
+                                  % (name, shared, data_names[name], len(set(columns)), len(columns)))
+            elif len(_get_name_indices(xyz, name)) > len(set(columns)):
+                warnings.warn("%s variables share the input columns (index, lag) %s, so the fitted "
+                              "array holds %d %s columns for %d distinct input columns (collinear "
+                              "predictors). Use a data_transform that reduces each variable's "
+                              "dimension (e.g. PCA)."
+                              % (name, shared, len(_get_name_indices(xyz, name)), name, len(set(columns))))
+
         # Fit the model 
         # Copy and fit the model
         a_model = deepcopy(self.model)
@@ -652,6 +699,22 @@ class Models():
                                                   space, one_d='column')
             if conditions_data.shape[0] != intervention_data.shape[0]:
                 raise ValueError("conditions_data.shape[0] must match intervention_data.shape[0].")
+        # An input column shared by two X (or S) variables must get the same value through each.
+        # Checked in the original space (in a transformed space the columns are no longer the
+        # input columns); with transform_by_vector=False each shared column is given once.
+        if self.transform_by_vector and (transform_interventions_and_prediction or
+                                         self.fit_results['fitted_data_transform'] is None):
+            for name, data, data_name in [('X', intervention_data if self.X_as_predictor else None, 'intervention_data'),
+                                          ('S', conditions_data if use_conditions else None, 'conditions_data')]:
+                if data is None:
+                    continue
+                columns = _input_columns(self.dataframe, self._get_nodes(name))  # one per column of data
+                for c in _shared_columns(columns):
+                    positions = [i for i, x in enumerate(columns) if x == c]   # its columns in data
+                    if not np.all(data[:, positions] == data[:, positions[:1]]):
+                        raise ValueError("%s gives the input column (index, lag) %s, which two %s "
+                                         "variables share, different values; give it the same value "
+                                         "through each variable." % (data_name, c, name))
 
         # Print message
         if self.verbosity > 1:

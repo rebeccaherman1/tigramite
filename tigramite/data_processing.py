@@ -957,7 +957,8 @@ class DataFrame():
         if remove_duplicates: #when a transformation that needs duplicates and overlaps will not be applied
             #remove input-level duplicates within each set of nodes
             #not necessary for Y because it will always be a target, whether causal discovery or effect estimation
-            #TODO if happens for X during effect estimation, then how will we pass in data later?!
+            #in effect estimation, data for X and Z (user conditions) then gives each shared input column
+            #once; Models.get_general_fitted_model warns about this
             X = _remove_duplicates(X, 'x')
             Z = _remove_duplicates(Z, 'z')
             extraZ = _remove_duplicates(extraZ, 'e')
