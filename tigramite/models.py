@@ -566,7 +566,7 @@ class Models():
         as_cube : bool (default: False)
             If True, return the prediction as iris cube(s) on the grid of each Y variable,
             in the variables' original units, instead of an array. Requires a dataframe
-            that can build cubes (one with a to_static_cubes method, such as a
+            that can build cubes (one with a vectors_to_cubes method, such as a
             GriddedDataFrame made with from_cubes) and, if a data_transform was used,
             transform_interventions_and_prediction=True.
 
@@ -617,7 +617,7 @@ class Models():
                 transform_interventions_and_prediction = False
 
         if as_cube:
-            if not hasattr(self.dataframe, 'to_static_cubes'):
+            if not hasattr(self.dataframe, 'vectors_to_cubes'):
                 raise ValueError("as_cube=True needs the model to be fitted on a dataframe that can "
                                  "build cubes (e.g. GriddedDataFrame.from_cubes).")
             if self.fit_results['fitted_data_transform'] is not None and not transform_interventions_and_prediction:
@@ -863,7 +863,7 @@ class Models():
             # dimension (for each Y variable, if a dict).
             # Input:
             #   cubes: iris CubeList with one cube per sample, or a dict of such CubeLists
-            #       by Y variable (as returned by to_static_cubes).
+            #       by Y variable (as returned by vectors_to_cubes).
             if isinstance(cubes, dict):
                 return {key: stack_samples(value) for key, value in cubes.items()}
             for index, cube in enumerate(cubes):
@@ -887,10 +887,10 @@ class Models():
             values = prediction[:, 0, :]            # (interventions, Y columns)
             if single_intervention:
                 values = values[0]                  # one cube instead of a CubeList
-            return self.dataframe.to_static_cubes(self.Y, values)
+            return self.dataframe.vectors_to_cubes(self.Y, values)
 
         # several values per Y column: one cube with a 'sample' dimension per intervention
-        per_intervention = [stack_samples(self.dataframe.to_static_cubes(self.Y, values))
+        per_intervention = [stack_samples(self.dataframe.vectors_to_cubes(self.Y, values))
                             for values in prediction]
         if single_intervention:
             return per_intervention[0]
