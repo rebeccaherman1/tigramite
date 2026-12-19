@@ -1,4 +1,4 @@
-"""PartialOutLowRank through tigramite: fit_total_effect_lowrank on synthetic fields shaped like
+"""PartialOutLowRank through tigramite: fit_total_effect_lowrank on synthetic gridded data shaped like
 the ENSO-NAO setup (Z = fall SST, X = winter SST, Y = winter PSL, a rank-1 true effect), with a
 data transform, a fixed rank, per-vector PCA, an empty adjustment set, a block bootstrap, and
 no causal path with conditions S. Each check prints OK or FAIL."""
@@ -13,8 +13,8 @@ from partial_out_lowrank import PartialOutLowRank, fit_total_effect_lowrank
 ok = lambda c: "OK " if c else "FAIL"
 dt = dp.StandardTotalVarianceScaler()
 
-# Fields shaped like the ENSO-NAO setup: Z = fall SST field (pz), X = winter SST field (px),
-# Y = winter PSL field (py); X persists from Z, Z also affects Y directly (confounding)
+# Gridded data shaped like the ENSO-NAO setup: Z = fall SST (pz gridpoints), X = winter SST (px),
+# Y = winter PSL (py); X persists from Z, Z also affects Y directly (confounding)
 rng = np.random.default_rng(3)
 n, pz, px, py = 1199, 30, 20, 15
 modes = rng.normal(size=(3, pz))

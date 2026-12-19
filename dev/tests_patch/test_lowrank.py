@@ -1,6 +1,7 @@
 """PartialOutLowRank on its own (no tigramite): it agrees exactly with a naive implementation,
-its prediction cache gives the uncached result, its alpha tuning matches sklearn's RidgeCV, and
-it works with an empty adjustment set. Each check prints OK or FAIL."""
+its prediction cache gives the uncached result, its alpha tuning matches sklearn's RidgeCV, it
+works with an empty adjustment set, and it refuses a zero y_weight. Each check prints OK or
+FAIL."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import _setup
 import sys, warnings, time
 warnings.filterwarnings('ignore')
@@ -61,3 +62,11 @@ print(ok(np.isclose(a_blk, a_skb)), f"blocked alpha {a_blk:.4g} vs sklearn Ridge
 # --- 4. empty adjustment set, tuned rank -------------------------------------------------------
 e = PartialOutLowRank(n_x=px).fit(Xb, Y)
 print(ok(np.isfinite(e.predict(Xb)).all()), f"empty adjustment set works; chosen rank {e.rank_}, alpha {e.alpha_:.3g}")
+
+# --- 5. y_weights must be positive ------------------------------------------------------------
+# a Y column of weight 0 cannot be predicted (the fit divides by sqrt(weight)): a clear error
+w0 = np.ones(Y.shape[1]); w0[-1] = 0.0
+try:
+    PartialOutLowRank(n_x=px, rank=1, alpha=1.0, y_weights=w0).fit(Xb, Y); print("FAIL a zero y_weight was accepted")
+except ValueError as err:
+    print(ok("finite and positive" in str(err)), "a zero y_weight: clear error")

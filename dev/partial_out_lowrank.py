@@ -24,6 +24,10 @@ Usage
     est.rank_, est.alpha_                   # chosen rank and effect-step alpha
     est.x_maps_, est.y_patterns_            # the k channels (see PartialOutLowRank)
 
+    # effect per unit of each X column, as cubes of Y in units of Y per unit of X
+    # (needs a GriddedDataFrame built with from_cubes)
+    effects = effect_to_cubes(ce)
+
     # without a causal path from X to Y and with conditions S, the same call fits a
     # reduced-rank ridge of Y on S (see fit_total_effect_lowrank)
 
@@ -47,7 +51,7 @@ from copy import deepcopy
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.model_selection import KFold
 
-__all__ = ["PartialOutLowRank", "fit_total_effect_lowrank", "pooled_alpha_rank"]
+__all__ = ["PartialOutLowRank", "fit_total_effect_lowrank", "effect_to_cubes", "pooled_alpha_rank"]
 
 DEFAULT_ALPHAS = np.logspace(-3, 5, 33)
 
@@ -55,15 +59,6 @@ DEFAULT_ALPHAS = np.logspace(-3, 5, 33)
 # --------------------------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------------------------
-
-def _as_2d(y):
-    """y as a 2D float array (n_samples, n_columns).
-    
-    Input:
-        y: array of shape (n_samples,) or (n_samples, n_columns)."""
-    y = np.asarray(y, dtype=float)
-    return y[:, None] if y.ndim == 1 else y
-
 
 def _blocked_folds(n, n_splits):
     """Contiguous folds in time order (no shuffling).
@@ -141,7 +136,6 @@ def _tune_alpha_per_block(A, Y, blocks, alphas, mode, n_splits, col_weights):
         mode: 'loo' (exact leave-one-out) or 'blocked' (contiguous-block CV).
         n_splits: number of folds for 'blocked'.
         col_weights: weight of each column of Y in the error (n_y weights, then ones)."""
-    alphas = np.asarray(alphas, float)
     err = np.zeros((len(alphas), Y.shape[1]))
     if mode == "loo":
         path = _RidgePath(A, Y)
@@ -228,14 +222,17 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
 
     def _y_weights(self, n_y):
         """Normalised Y-column weights (mean 1), or ones if y_weights is None.
-        
+
         Input:
             n_y: number of Y columns, to check y_weights against."""
         if self.y_weights is None:
             return np.ones(n_y)
-        w = np.asarray(self.y_weights, dtype=float).ravel()
+        w = np.asarray(self.y_weights)
         if w.shape != (n_y,):
             raise ValueError(f"y_weights has {w.size} entries but Y has {n_y} columns")
+        if not np.all(np.isfinite(w) & (w > 0)):         # the fit divides by sqrt(w)
+            raise ValueError("y_weights must be finite and positive; a Y column of weight 0 cannot "
+                             "be predicted (GriddedDataFrame drops gridpoints of weight 0)")
         return w / w.mean()
 
     def _candidate_ranks(self, max_rank):
@@ -299,24 +296,22 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         """Inputs:
             X: predictor array as tigramite passes it, [X | adjustment set | conditions]
                 (n_samples, n_x + n_w); its first n_x columns are X.
-            y: targets (n_samples,) or (n_samples, n_y)."""
+            y: targets (n_samples, n_y)."""
         if self.n_x is None:
             raise ValueError("n_x is not set; fit through fit_total_effect_lowrank(), which sets it")
-        A = np.asarray(X, dtype=float)
-        Y = _as_2d(y)
-        n, n_y = Y.shape
-        Xb, W = A[:, :self.n_x], A[:, self.n_x:]
+        n, n_y = y.shape
+        Xb, W = X[:, :self.n_x], X[:, self.n_x:]
         w = self._y_weights(n_y)
         s_w = np.sqrt(w)
 
-        RY, RX = self._residuals(Xb, W, Y, w)
+        RY, RX = self._residuals(Xb, W, y, w)
 
         max_rank = min(self.n_x, n_y, n - 1)
         ranks = self._candidate_ranks(max_rank)
         if self.alpha is not None:
             alphas = [float(self.alpha)]
         else:
-            alphas = list(np.asarray(DEFAULT_ALPHAS if self.alphas is None else self.alphas, float))
+            alphas = DEFAULT_ALPHAS if self.alphas is None else self.alphas
 
         # ---- tune (alpha, rank) of the effect step by blocked CV on the residuals ------------
         self.cv_scores_ = None
@@ -375,8 +370,7 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
     def predict(self, X):
         """Input:
             X: predictor array [X | adjustment set | conditions] (n_samples, n_x + n_w)."""
-        A = np.asarray(X, dtype=float)
-        Xb, W = A[:, :self.n_x], A[:, self.n_x:]
+        Xb, W = X[:, :self.n_x], X[:, self.n_x:]
         m_y, m_x = self._adjustment_predictions(W)
         return m_y + ((Xb - m_x) @ self.x_maps_) @ self.y_patterns_ + self.residual_offset_
 
@@ -433,6 +427,134 @@ def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None,
     if _count_leading_columns(ce) != n_x:
         raise RuntimeError("The number of X columns changed between the two passes; refusing to continue.")
     return ce
+
+
+def _effects_by_prediction(ce, n_x, n_s):
+    """Effects (n_x, n_Y columns) in original units from predictions: E[Y | do(X = e_j)] -
+    E[Y | do(X = 0)] for each X column j (with conditions S at S = 0, which does not change
+    the difference for an estimator in which X and S enter additively, as here), checked
+    against do(X = 2 e_j) to be the same at every value of X.
+
+    Inputs:
+        ce: the fitted CausalEffects (see effect_to_cubes).
+        n_x, n_s: numbers of X and S columns in the dataframe (original units)."""
+    eye = np.eye(n_x)
+    interventions = np.vstack([np.zeros((1, n_x)), eye, 2 * eye])
+    conditions = np.zeros((len(interventions), n_s)) if n_s else None
+    transformed = ce.model.fit_results["fitted_data_transform"] is not None
+    pred = np.asarray(ce.predict_total_effect(intervention_data=interventions, conditions_data=conditions,
+                                              transform_interventions_and_prediction=transformed))
+    pred = pred.reshape(len(interventions), -1)
+    effects = pred[1:n_x + 1] - pred[0]
+    second = pred[n_x + 1:] - pred[1:n_x + 1]
+    scale = max(np.abs(effects).max(), np.abs(pred).max() * 1e-12, 1e-300)
+    if not np.allclose(effects, second, rtol=1e-6, atol=1e-9 * scale):
+        raise ValueError("the effect of X is not the same at every value of X (a nonlinear "
+                         "data_transform or estimator), so an effect per unit of X is not defined; "
+                         "compare predictions at the X values of interest instead")
+    return effects
+
+
+def _effects_from_matrix(ce, n_x, n_y):
+    """Effects (n_x, n_y) in original units from the fitted PartialOutLowRank's
+    effect_matrix_, rescaled for a StandardScaler-type data_transform (StandardScaler,
+    StandardTotalVarianceScaler): with x' = (x - m_x) / s_x and y' = (y - m_y) / s_y per
+    column, an effect B' in transformed units is s_y / s_x * B' in original units.
+
+    Inputs:
+        ce: the fitted CausalEffects (see effect_to_cubes).
+        n_x, n_y: numbers of X and Y columns in the dataframe (original units)."""
+    from sklearn.preprocessing import StandardScaler
+    if not ce.model.X_as_predictor:                     # no causal path: no effect
+        return np.zeros((n_x, n_y))
+    est = ce.model.fit_results["model"]
+    if not hasattr(est, "effect_matrix_"):
+        raise ValueError("method='matrix' needs an estimator with effect_matrix_ (PartialOutLowRank); "
+                         "use method='predict'")
+    effects = est.effect_matrix_
+    fitted = ce.model.fit_results["fitted_data_transform"]
+    if fitted is None:
+        return effects
+
+    def scales(name, nodes, n):
+        # Per-column scale of the fitted transform(s) of node type `name`, in column order.
+        # Inputs:
+        #   name: 'X' or 'Y'.
+        #   nodes: the (var, lag) nodes of that type (ce.model.X or ce.model.Y), for transforms
+        #       fitted per vector.
+        #   n: the expected number of columns.
+        transforms = [fitted[v] for v in nodes] if ce.model.transform_by_vector else [fitted[name]]
+        if not all(isinstance(t, StandardScaler) for t in transforms):
+            raise ValueError("method='matrix' handles StandardScaler-type data_transforms only; "
+                             "use method='predict'")
+        s = np.concatenate([t.scale_ if t.scale_ is not None else np.ones(t.n_features_in_)
+                            for t in transforms])
+        if s.size != n:
+            raise ValueError(f"the {name} transform has {s.size} columns, the dataframe {n}; "
+                             "use method='predict'")
+        return s
+    s_x, s_y = scales("X", ce.model.X, n_x), scales("Y", ce.model.Y, n_y)
+    return effects / s_x[:, None] * s_y[None, :]
+
+
+def effect_to_cubes(ce, method="predict"):
+    """The effect on Y of one unit of each X column, in the variables' original units, as
+    cubes on Y's grid with units of Y per unit of X (e.g. K / hPa) and a name saying so.
+    Without a causal path the effects are zero. Meant for an X with few columns (e.g. an
+    index); for a gridded X it gives one map per X gridpoint.
+
+    Inputs:
+        ce: a CausalEffects fitted (e.g. with fit_total_effect_lowrank) on a GriddedDataFrame
+            built with from_cubes.
+        method: how the effects are computed.
+            'predict' (default): from predictions, E[Y | do(X = e_j)] - E[Y | do(X = 0)] for
+                each X column j, so that tigramite's own data_transform handling gives
+                original units for any affine transform and any linear estimator; an error if
+                the effect is not the same at every value of X (a nonlinear transform or
+                estimator), since a per-unit effect is then not defined. 2 n_x + 1
+                predictions.
+            'matrix': from the fitted PartialOutLowRank's effect_matrix_, rescaled for a
+                StandardScaler-type transform (or none); faster, but an error for other
+                estimators or transforms.
+    Returns, for a single X column, what df.vectors_to_cubes returns (a cube for one Y
+    variable, a dict of cubes by name for several); for several X columns, a list of those,
+    one per X column."""
+    df = getattr(ce, "dataframe", None)
+    if df is None or not hasattr(df, "vectors_to_cubes"):
+        raise ValueError("ce must be fitted on a GriddedDataFrame built with from_cubes")
+    names = df._names()
+    listX = [(df._var_index(v), lag) for v, lag in ce.listX]
+    listY = [(df._var_index(v), lag) for v, lag in ce.listY]
+    lengths_x = [int(df.vector_lengths[v]) for v, lag in listX]
+    n_x = sum(lengths_x)
+    if method == "predict":
+        n_s = sum(int(df.vector_lengths[df._var_index(v)]) for v, lag in ce.listS)
+        effects = _effects_by_prediction(ce, n_x, n_s)
+    elif method == "matrix":
+        effects = _effects_from_matrix(ce, n_x, sum(int(df.vector_lengths[v]) for v, lag in listY))
+    else:
+        raise ValueError(f"method must be 'predict' or 'matrix', not {method!r}")
+    def per_unit(y_units, x_units):
+        # Units of Y per unit of X, written with the variables' own unit names (e.g. K / hPa,
+        # (m s-1) / hPa); unknown if either is.
+        # Inputs:
+        #   y_units, x_units: cf_units Units of a Y and an X variable.
+        from cf_units import Unit
+        if y_units.is_unknown() or x_units.is_unknown():
+            return Unit("unknown")
+        word = lambda u: str(u) if str(u).replace("-", "").replace("_", "").isalnum() else f"({u})"
+        return Unit(f"{word(y_units)} / {word(x_units)}")
+
+    columns = df.make_vector_node_dict(lengths_x, include_lag=False)   # X columns by X entry
+    out = []
+    for i, (vx, lag_x) in enumerate(listX):
+        x_units = df.templates[vx].units
+        for k, j in enumerate(np.arange(n_x)[columns[i]]):
+            x_name = names[vx] if lengths_x[i] == 1 else f"{names[vx]} column {k}"
+            units = [per_unit(df.templates[vy].units, x_units) for vy, lag in listY]
+            labels = [f"change of {names[vy]} per unit of {x_name}" for vy, lag in listY]
+            out.append(df.vectors_to_cubes(listY, effects[j], units=units, name=labels))
+    return out[0] if n_x == 1 else out
 
 
 def pooled_alpha_rank(estimators):
