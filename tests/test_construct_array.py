@@ -174,3 +174,22 @@ def test_construct_array_duplicate_warning():
         _, xyz, _ = dataframe.construct_array(X=[(0, 0), (2, 0)], Y=[(1, 0)], Z=[], extraZ=[(3, 0)],
                                               tau_max=0, remove_duplicates=True, remove_overlaps=False)
     np.testing.assert_array_equal(xyz, [0, 0, 1, 3])
+
+def test_vector_lengths_list():
+    """A list of vector lengths gives consecutive blocks of columns to the variables."""
+    data = np.random.default_rng(0).normal(size=(50, 5))
+    dataframe = pp.DataFrame(data, vector_vars=[2, 1, 2])
+    np.testing.assert_array_equal(dataframe.vector_lengths, [2, 1, 2])
+    assert dataframe.vector_vars[2] == [(3, 0), (4, 0)]
+
+def test_vector_lengths_list_not_integers():
+    """A list of vector lengths that are not integers is refused."""
+    data = np.random.default_rng(0).normal(size=(50, 5))
+    with pytest.raises(TypeError, match="does not accept a list of"):
+        pp.DataFrame(data, vector_vars=[2.0, 3.0])
+
+def test_vector_lengths_list_not_spanning():
+    """A list of vector lengths that does not add up to the number of columns is refused."""
+    data = np.random.default_rng(0).normal(size=(50, 5))
+    with pytest.raises(ValueError, match="covering only 4 of 5"):
+        pp.DataFrame(data, vector_vars=[2, 2])
