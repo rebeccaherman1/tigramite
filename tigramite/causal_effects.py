@@ -795,14 +795,15 @@ class CausalEffects(Graphs):
             sklearn.preprocessing.StandardScaler for simple standardization. 
             sklearn.pipeline.Pipeline can be used for sequential transformations. 
             Additional custom sklearn-based transformations can be found in 
-            data_processing.py under ###Custom sklearn-based transformations###. 
+            tigramite/scalers.py. 
             For vectorized data, tigramite.data_processing.StandardTotalVarianceScaler
             is recommended. The fitted parameters are stored. 
         transform_by_vector : boolean, optional (default: None)
             Determines whether the data_transform should be applied to the data matrix
             as a whole, or should be applied to vector-nodes individually. Recommended
             for vectorized dataframes; defaults within Models to whether the dataframe 
-            has vector data.
+            has vector data. With column weights (e.g. a GriddedDataFrame's cell areas), see
+            Models for feature_weight.
         mask_type : {None, 'y','x','z','xy','xz','yz','xyz'}
             Masking mode: Indicators for which variables in the dependence
             measure I(X; Y | Z) the samples should be masked. If None, the mask

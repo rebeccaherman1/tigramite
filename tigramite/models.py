@@ -10,7 +10,7 @@
 
 from __future__ import print_function
 from copy import deepcopy
-import json, warnings, os, pathlib
+import json, warnings, os, pathlib, inspect
 import numpy as np
 import sklearn
 import sklearn.linear_model
@@ -169,13 +169,23 @@ class Models():
         sklearn.preprocessing.StandardScaler for simple standardization. 
         sklearn.pipeline.Pipeline can be used for sequential transformations. 
         Additional custom sklearn-based transformations can be found in 
-        data_processing.py under ###Custom sklearn-based transformations###. 
+        tigramite/scalers.py. 
         For vectorized data, tigramite.data_processing.StandardTotalVarianceScaler
         is recommended. The fitted parameters are stored. 
     transform_by_vector : boolean, optional (default: dataframe.has_vector_data)
         Determines whether the data_transform should be applied to the data matrix
         as a whole, or should be applied to vector-level nodes individually. Recommended
         for vectorized dataframes; defaults to whether the dataframe is vectorized.
+        If the dataframe gives column weights (column_weights, e.g. the cell areas of a
+        GriddedDataFrame) and the data_transform's fit accepts feature_weight (e.g.
+        StandardTotalVarianceScaler), the weights are passed as feature_weight, as they
+        are: each variable's own when True, and those of all variables of a node type
+        together when False. Then the weights of these variables must be in the same unit
+        (the dataframe's weight_unit: cell areas in m2, or custom weights), so that they
+        can be compared; else an error is raised, unless none of them is given weights
+        on purpose (the dataframe's is_weighted), and the transform gets no weights. If
+        the fit does not accept them, a variable given weights on purpose gets a warning
+        that they are not used.
     mask_type : {None, 'y','x','z','xy','xz','yz','xyz'}
         Masking mode: Indicators for which variables in the dependence
         measure I(X; Y | Z) the samples should be masked. If None, the mask
@@ -338,16 +348,70 @@ class Models():
     
     #selects variables from `array` using indices I and fits sklearn object to the selected variables,
     #Returns tuple with fitted transform and transformed data. Maintains language of computational efficiency
-    def _fit_transform(self, array, I=None):
+    #fit_params (optional) are passed to the transform's fit, e.g. feature_weight.
+    def _fit_transform(self, array, I=None, **fit_params):
         loc_array = _to_sklearn(array, I=I)
         loc_transform = deepcopy(self.data_transform)
-        loc_array = _from_sklearn(loc_transform.fit_transform(loc_array))
+        loc_array = _from_sklearn(loc_transform.fit_transform(loc_array, **fit_params))
         return (loc_transform, loc_array)
 
+    #Fit parameters for the data_transform from the dataframe's column weights (column_weights,
+    #e.g. a GriddedDataFrame's cell areas): {'feature_weight': one weight per column} if the
+    #transform's fit accepts feature_weight, else {}. The weights are passed as they are; with
+    #several variables (one transform for a node type), they must be in the same unit (cell
+    #areas in m2, or custom weights; the dataframe's weight_unit) so that they can be compared,
+    #else a ValueError, unless none of them is given weights on purpose (then {}).
+    #Inputs:
+    #   nodes: array of the vector node of each column the transform is fitted on, in order
+    #       (from vector_nodes).
+    #   node_dict: dict mapping each vector node to its (var, lag) in the dataframe.
+    def _feature_weight_params(self, nodes, node_dict):
+        if not hasattr(self.dataframe, 'column_weights'):
+            return {}
+        node_list = np.unique(nodes)                     # the vector nodes, once each
+        variables = np.unique([node_dict[i][0] for i in node_list])   # their variables, once each
+        if 'feature_weight' not in inspect.signature(self.data_transform.fit).parameters:
+            # e.g. PCA or sklearn's scalers; a warning only for variables given weights on
+            # purpose, not e.g. for an index or weighting='unweighted'
+            for var in variables:
+                if self.dataframe.is_weighted(var):
+                    warnings.warn("variable %s has column weights (e.g. cell areas), but the fit of the "
+                                  "data_transform does not accept feature_weight, so they are not used. "
+                                  "Use a transform that accepts them (e.g. StandardTotalVarianceScaler), "
+                                  "or give them to the estimator (e.g. y_weights of PartialOutLowRank)."
+                                  % var)
+            return {}
+        if not any(self.dataframe.is_weighted(var) for var in variables):
+            return {}
+        units = [self.dataframe.weight_unit(var) for var in variables]
+        if len(variables) > 1 and not (len(set(units)) == 1 and units[0] in ('m2', 'custom')):
+            raise ValueError("the data_transform is fitted on variables %s together "
+                             "(transform_by_vector=False), but their column weights cannot be compared "
+                             "(units %s; None: no weights). Give them all cell areas in m2 or all custom "
+                             "weights, set weighting='unweighted', or use transform_by_vector=True."
+                             % (list(variables), units))
+        weights = np.empty(len(nodes))                   # one weight per column
+        for i in node_list:
+            var = node_dict[i][0]
+            positions = np.flatnonzero(nodes == i)       # the columns of this node
+            w = self.dataframe.column_weights(var)
+            if len(w) != len(positions):
+                # columns shared with another variable were removed, so the weights no longer
+                # match the columns; the transform is then fitted without them
+                warnings.warn("variable %s: %d of its columns are in the data, but it has %d column "
+                              "weights; the data_transform is fitted without feature_weight."
+                              % (var, len(positions), len(w)))
+                return {}
+            weights[positions] = w
+        return {'feature_weight': weights}
+
     #transforms data separated by vector node and lag. Returns fitted transform and transformed data.
-    def _fit_vector_transform(self, array, vector_nodes, i):
+    #node_dict (optional): dict mapping each vector node to its (var, lag), to pass the
+    #variable's column weights to the transform (see _feature_weight_params).
+    def _fit_vector_transform(self, array, vector_nodes, i, node_dict=None):
         loc_indices = _get_vector_node(vector_nodes, i)
-        return self._fit_transform(array, I=loc_indices)
+        fit_params = {} if node_dict is None else self._feature_weight_params(np.asarray(vector_nodes)[loc_indices], node_dict)
+        return self._fit_transform(array, I=loc_indices, **fit_params)
 
     # @profile    
     def get_general_fitted_model(self, 
@@ -468,7 +532,8 @@ class Models():
                     I = _get_indices(xyz, w)
                     if len(I) == 0:
                         continue
-                    w_transform, w_array = self._fit_transform(array, I=I)
+                    w_transform, w_array = self._fit_transform(array, I=I,
+                        **self._feature_weight_params(np.asarray(vector_nodes)[I], node_dict))
                     if name != 'Z':
                         self.fitted_data_transform[name] = w_transform
                     array_list += [w_array]
@@ -490,7 +555,7 @@ class Models():
                 vector_node_list = []
                 for i in node_dict.keys(): #doesn't need to be in the same order as otherwise xyz
                     varlag = node_dict[i]
-                    self.fitted_data_transform[varlag], p_array = self._fit_vector_transform(array, vector_nodes, i)
+                    self.fitted_data_transform[varlag], p_array = self._fit_vector_transform(array, vector_nodes, i, node_dict=node_dict)
                     array_list += [p_array]
                     n_f = _get_num_variables(p_array, efficient_representation=True)
                     xyz_list += [_get_xyz_from_vector_node(vector_nodes, xyz, i)]*n_f 
