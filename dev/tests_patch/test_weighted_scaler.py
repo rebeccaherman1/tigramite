@@ -1,7 +1,9 @@
 """StandardTotalVarianceScaler with feature_weight: without weights the scaling is unchanged;
 with weights each column is scaled by sqrt(weight) and the total variance is the weighted sum
 of the column variances; inverse_transform restores the data; fit_transform passes the weights
-on; wrong weights are refused. Each check prints OK or FAIL."""
+on; wrong weights are refused. Also: the scaler lives in tigramite.scalers, is still reached
+through tigramite.data_processing, and data_processing imports without sklearn. Each check
+prints OK or FAIL."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import _setup
 import numpy as np
 
@@ -42,3 +44,19 @@ for bad, what in [(w[:3], "wrong length"), (np.array([1., 0., 1., 1.]), "a weigh
         StandardTotalVarianceScaler().fit(X, feature_weight=bad); print("FAIL %s accepted" % what)
     except ValueError:
         print("OK  feature_weight with %s: refused" % what)
+
+# the scaler is in tigramite.scalers; tigramite.data_processing gives the same class
+import tigramite.scalers, tigramite.data_processing
+print(ok(tigramite.data_processing.StandardTotalVarianceScaler is tigramite.scalers.StandardTotalVarianceScaler),
+      "data_processing.StandardTotalVarianceScaler is scalers.StandardTotalVarianceScaler")
+
+# without sklearn, data_processing still imports; only asking for the scaler needs sklearn
+import subprocess
+code = ("import sys; sys.modules['sklearn'] = None\n"          # makes 'import sklearn' fail
+        "import tigramite.data_processing as dp\n"
+        "try:\n    dp.StandardTotalVarianceScaler\n    print('scaler without sklearn')\n"
+        "except ImportError:\n    print('ImportError for the scaler')\n")
+out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                     env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
+print(ok(out.returncode == 0 and out.stdout.strip() == "ImportError for the scaler"),
+      "without sklearn: data_processing imports, the scaler raises ImportError when asked for")
