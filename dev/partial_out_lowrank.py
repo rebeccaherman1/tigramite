@@ -176,6 +176,11 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
     nuisance_alphas : array-like or None
         Candidate penalties for the adjustment regressions E[Y|W] and E[X|W] (one alpha each).
         None: DEFAULT_ALPHAS.
+    nuisance_alpha_y, nuisance_alpha_x : float or None
+        None: the alpha of E[Y|W] (resp. E[X|W]) chosen from `nuisance_alphas`, in each
+        cross-fitting fold and on all data. float: fixed, everywhere (e.g. the
+        nuisance_alpha_y_ and nuisance_alpha_x_ of an earlier fit, to bootstrap with fixed
+        hyperparameters).
     nuisance_cv : {'blocked', 'loo'}
         How those two alphas are tuned: contiguous-block CV (robust to year-to-year
         autocorrelation of the residuals) or exact leave-one-out (faster).
@@ -206,7 +211,8 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
     # Defaults are None, not arrays: sklearn's printing (e.g. displaying the estimator in a
     # notebook) compares each default with a placeholder, which fails for a numpy array.
     def __init__(self, n_x=None, rank=None, ranks=None, alpha=None, alphas=None,
-                 nuisance_alphas=None, nuisance_cv="blocked", n_splits=5, y_weights=None):
+                 nuisance_alphas=None, nuisance_alpha_y=None, nuisance_alpha_x=None,
+                 nuisance_cv="blocked", n_splits=5, y_weights=None):
         """Inputs: as described under Parameters in the class docstring."""
         self.n_x = n_x
         self.rank = rank
@@ -214,6 +220,8 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         self.alpha = alpha
         self.alphas = alphas
         self.nuisance_alphas = nuisance_alphas
+        self.nuisance_alpha_y = nuisance_alpha_y
+        self.nuisance_alpha_x = nuisance_alpha_x
         self.nuisance_cv = nuisance_cv
         self.n_splits = n_splits
         self.y_weights = y_weights
@@ -272,8 +280,18 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         blocks = [np.arange(n_y), np.arange(n_y, T.shape[1])]
         col_w = np.concatenate([w, np.ones(Xb.shape[1])])
         nu_alphas = DEFAULT_ALPHAS if self.nuisance_alphas is None else self.nuisance_alphas
-        tune = lambda A, B: _tune_alpha_per_block(A, B, blocks, nu_alphas,
-                                                  self.nuisance_cv, self.n_splits, col_w)
+        fixed = [self.nuisance_alpha_y, self.nuisance_alpha_x]
+
+        def tune(A, B):
+            # The alphas of E[Y|W] and E[X|W]: each fixed one as given, the others tuned on A, B.
+            # Inputs:
+            #   A: rows of the adjustment set W.
+            #   B: the same rows of the targets [Y | X].
+            if None not in fixed:
+                return fixed
+            tuned = _tune_alpha_per_block(A, B, blocks, nu_alphas, self.nuisance_cv,
+                                          self.n_splits, col_w)
+            return [t if f is None else f for f, t in zip(fixed, tuned)]
         That = np.empty_like(T)
         for tr, te in _blocked_folds(n, self.n_splits):
             a_y, a_x = tune(W[tr], T[tr])

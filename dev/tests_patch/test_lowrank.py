@@ -1,7 +1,7 @@
 """PartialOutLowRank on its own (no tigramite): it agrees exactly with a naive implementation,
 its prediction cache gives the uncached result, its alpha tuning matches sklearn's RidgeCV, it
-works with an empty adjustment set, and it refuses a zero y_weight. Each check prints OK or
-FAIL."""
+works with an empty adjustment set, it refuses a zero y_weight, and it keeps fixed alphas of
+the adjustment regressions. Each check prints OK or FAIL."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import _setup
 import sys, warnings, time
 warnings.filterwarnings('ignore')
@@ -70,3 +70,23 @@ try:
     PartialOutLowRank(n_x=px, rank=1, alpha=1.0, y_weights=w0).fit(Xb, Y); print("FAIL a zero y_weight was accepted")
 except ValueError as err:
     print(ok("finite and positive" in str(err)), "a zero y_weight: clear error")
+
+# --- 6. fixed alphas of the adjustment regressions ---------------------------------------------
+# different fixed alphas for E[Y|W] and E[X|W] give the naive reference with those alphas
+a_ny, a_nx = 7.0, 2.0
+est6 = PartialOutLowRank(n_x=px, rank=k, alpha=a_fin, nuisance_alpha_y=a_ny, nuisance_alpha_x=a_nx,
+                         y_weights=wts).fit(A, Y)
+for tr, te in KFold(5, shuffle=False).split(A):
+    RY[te] = Y[te] - Ridge(alpha=a_ny).fit(W[tr], Y[tr]).predict(W[te])
+    RX[te] = Xb[te] - Ridge(alpha=a_nx).fit(W[tr], Xb[tr]).predict(W[te])
+mrx, mry = RX.mean(0), RY.mean(0)
+B = np.linalg.solve((RX - mrx).T @ (RX - mrx) + a_fin * np.eye(px), (RX - mrx).T @ (RY - mry))
+_, _, Vt = np.linalg.svd(((RX - mrx) @ B) * s, full_matrices=False)
+Bk6 = (B * s) @ Vt[:k].T @ Vt[:k] / s
+print(ok(np.allclose(est6.effect_matrix_, Bk6) and (est6.nuisance_alpha_y_, est6.nuisance_alpha_x_) == (a_ny, a_nx)),
+      "fixed nuisance_alpha_y and nuisance_alpha_x: used everywhere, equal to the naive reference")
+# only the alpha of E[Y|W] fixed: it is kept, and the alpha of E[X|W] is tuned (as without fixing)
+est7 = PartialOutLowRank(n_x=px, rank=k, alpha=a_fin, nuisance_alpha_y=a_ny).fit(A, Y)
+est8 = PartialOutLowRank(n_x=px, rank=k, alpha=a_fin).fit(A, Y)
+print(ok(est7.nuisance_alpha_y_ == a_ny and est7.nuisance_alpha_x_ == est8.nuisance_alpha_x_),
+      "only nuisance_alpha_y fixed: kept; the alpha of E[X|W] tuned as before")
