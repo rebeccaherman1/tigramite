@@ -9,7 +9,7 @@ import importlib, numpy as np, iris, iris.cube, iris.coords, iris.coord_systems
 import iris.analysis.cartography as cart
 from cf_units import Unit
 import gridded_dataframe; importlib.reload(gridded_dataframe)
-from gridded_dataframe import Grid, GriddedDataFrame
+from gridded_dataframe import Grid, GriddedDataFrame, EARTH_RADIUS
 from tigramite.causal_effects import CausalEffects
 from partial_out_lowrank import PartialOutLowRank, fit_total_effect_lowrank
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -114,8 +114,9 @@ print(ok(gr.kind == 'rotated' and np.allclose(gr.lat, tlat) and np.allclose(gr.l
       f"rotated pole: true coordinates computed (lat {gr.lat.min():.1f} to {gr.lat.max():.1f})")
 refr = c_rot[0].copy(); [c.guess_bounds() for c in (refr.coord('grid_latitude'), refr.coord('grid_longitude'))]
 band = np.abs(np.diff(np.sin(np.deg2rad(refr.coord('grid_latitude').bounds)), axis=1)).ravel()
-print(ok(np.allclose(gr.cell_area, np.outer(band, np.deg2rad(np.diff(refr.coord('grid_longitude').bounds, axis=1)).ravel()).ravel())),
-      "rotated pole: exact areas from the rotated bounds")
+print(ok(np.allclose(gr.cell_area / EARTH_RADIUS**2, np.outer(band, np.deg2rad(np.diff(refr.coord('grid_longitude').bounds, axis=1)).ravel()).ravel())
+         and gr.area_unit == 'm2'),
+      "rotated pole: exact areas (m2) from the rotated bounds")
 
 # ---------- 5. numpy-only construction ------------------------------------------------------
 gn = Grid.rectilinear(lat, lon)

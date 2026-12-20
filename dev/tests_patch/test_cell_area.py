@@ -5,7 +5,8 @@ grids, area measures found by measure='area', a cell measure that does not span 
 dimensions, a cell measure that varies along time, and Grid.rectilinear without cell_area; and
 the weighting of columns ('area', 'land', 'ocean' from a land or sea area fraction, or custom),
 including gridpoints of weight 0, a land fraction that varies along time, and the weights of
-non-spatial variables. Each check prints OK or FAIL."""
+non-spatial variables, and which variables count as weighted; and the units of the areas and
+weights (m2 where known). Each check prints OK or FAIL."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import _setup
 import warnings
 
@@ -13,7 +14,7 @@ import importlib, numpy as np, iris, iris.cube, iris.coords
 import iris.analysis.cartography as cart
 from cf_units import Unit
 import gridded_dataframe; importlib.reload(gridded_dataframe)
-from gridded_dataframe import Grid, GriddedDataFrame
+from gridded_dataframe import Grid, GriddedDataFrame, EARTH_RADIUS
 warnings.filterwarnings("ignore", category=FutureWarning)
 ok = lambda c: "OK " if c else "FAIL"
 rng = np.random.default_rng(5); T = 50
@@ -105,13 +106,14 @@ c_cur.add_aux_coord(iris.coords.AuxCoord(LA, standard_name='latitude', units='de
 c_cur.add_aux_coord(iris.coords.AuxCoord(LO, standard_name='longitude', units='degrees', bounds=lob), (1, 2))
 df, msgs = build(c_cur)
 exact = (np.abs(np.sin(np.deg2rad(LA + 1)) - np.sin(np.deg2rad(LA - 1))) * np.deg2rad(2.0)).ravel()
-rel = np.abs(df.grids[0].cell_area / exact - 1).max()
+rel = np.abs(df.grids[0].cell_area / EARTH_RADIUS**2 / exact - 1).max()   # areas in m2
 print(ok(len(msgs) == 1 and "cell corners" in msgs[0]), "curvilinear with bounds: warns that the areas come from the corners")
-print(ok(rel < 1e-3), f"curvilinear with bounds: areas within {rel:.1e} of the exact ones (2-degree cells)")
+print(ok(rel < 1e-3 and df.grids[0].area_unit == 'm2'),
+      f"curvilinear with bounds: areas in m2, within {rel:.1e} of the exact ones (2-degree cells)")
 
 # ---------- 4. unstructured grid of cells with great-circle sides -------------------------------
 # the eight octants of the sphere (triangles bounded by the equator and meridians): each has area
-# pi/2 exactly, and together they cover the sphere
+# pi/2 R^2 exactly, and together they cover the sphere
 clat = np.repeat([45.0, -45.0], 4)
 clon = np.tile([45.0, 135.0, 225.0, 315.0], 2)
 pole = np.repeat([90.0, -90.0], 4)
@@ -121,9 +123,9 @@ c_un = iris.cube.Cube(rng.normal(size=(T, 8)), var_name='psl', units='hPa', dim_
 c_un.add_aux_coord(iris.coords.AuxCoord(clat, standard_name='latitude', units='degrees', bounds=vlat), 1)
 c_un.add_aux_coord(iris.coords.AuxCoord(clon, standard_name='longitude', units='degrees', bounds=vlon), 1)
 df, msgs = build(c_un)
-a = df.grids[0].cell_area
+a = df.grids[0].cell_area / EARTH_RADIUS**2             # areas on the unit sphere
 print(ok(len(msgs) == 1 and np.allclose(a, np.pi / 2) and np.isclose(a.sum(), 4 * np.pi)),
-      f"unstructured octants: areas {a.min():.6f}..{a.max():.6f} (pi/2 = {np.pi/2:.6f}), sum = 4 pi")
+      f"unstructured octants: areas {a.min():.6f}..{a.max():.6f} R^2 (pi/2 = {np.pi/2:.6f}), sum = 4 pi R^2")
 
 # ---------- 5. Grid.rectilinear without cell_area -----------------------------------------------
 # areas from edges guessed halfway between the points, with a warning; none with cell_area
@@ -255,3 +257,60 @@ df10 = GriddedDataFrame.from_cubes([rect_cube(lat, lon), idx, pcs])
 print(ok(np.array_equal(df10.column_weights(1), [1.]) and np.array_equal(df10.column_weights('pcs'), [1., 1., 1.])
          and df10.column_weights(0).shape == (lat.size * lon.size,)),
       "non-spatial variables: weight 1 per column (index: 1 column, 3 PCs: 3 columns); the field as before")
+# which variables count as weighted: the field ('area'), not the index or the PCs, and not a
+# field with weighting='unweighted'
+df10u = GriddedDataFrame.from_cubes([rect_cube(lat, lon), idx], weighting='unweighted')
+print(ok(df10.is_weighted(0) and not df10.is_weighted('nao') and not df10.is_weighted(2)
+         and not df10u.is_weighted(0)),
+      "is_weighted: True for an area-weighted field; False for an index, PCs, and an unweighted field")
+
+# ---------- 11. units of areas and weights -------------------------------------------------------
+# areas computed from bounds are in m2, the same as iris's area_weights
+df, _ = build(rect_cube(lat, lon))
+print(ok(df.grids[0].area_unit == 'm2' and np.allclose(df.grids[0].cell_area, aw)),
+      "areas from the bounds: in m2, equal to iris's area_weights")
+# a cell measure in km2 is converted to m2
+c = rect_cube(lat, lon)
+c.add_cell_measure(iris.coords.CellMeasure(aw.reshape(lat.size, lon.size) / 1e6, measure='area',
+                                           standard_name='cell_area', units='km2'), (1, 2))
+df, msgs = build(c)
+print(ok(not msgs and df.grids[0].area_unit == 'm2' and np.allclose(df.grids[0].cell_area, aw)),
+      "cell measure in km2: converted to m2, no warning")
+# a cell measure whose units are not an area: its values are relative weights, with a warning
+c = rect_cube(lat, lon)
+c.add_cell_measure(iris.coords.CellMeasure(aw.reshape(lat.size, lon.size), measure='area',
+                                           standard_name='cell_area', units='1'), (1, 2))
+df, msgs = build(c)
+print(ok(len(msgs) == 1 and "not an area unit" in msgs[0] and df.grids[0].area_unit is None
+         and np.allclose(df.grids[0].cell_area, aw)),
+      "cell measure with units '1': used as relative weights, with a warning")
+# cos(latitude) (a curvilinear grid without bounds) gives relative weights
+c_nob = iris.cube.Cube(rng.normal(size=(T,) + LA.shape), var_name='tos', dim_coords_and_dims=[(tcoord(), 0)])
+c_nob.add_aux_coord(iris.coords.AuxCoord(LA, standard_name='latitude', units='degrees'), (1, 2))
+c_nob.add_aux_coord(iris.coords.AuxCoord(LO, standard_name='longitude', units='degrees'), (1, 2))
+df_nob, _ = build(c_nob)
+print(ok(df_nob.grids[0].area_unit is None), "cos(latitude): relative weights (area_unit None)")
+# weight_unit of each kind of variable: area-weighted in m2 or relative, custom, unweighted,
+# non-spatial
+lf11 = np.zeros((lat.size, lon.size)); lf11[:3] = 1.0
+c_l = rect_cube(lat, lon)
+c_l.add_ancillary_variable(iris.coords.AncillaryVariable(lf11, standard_name='land_area_fraction', units='1'), (1, 2))
+units = [GriddedDataFrame.from_cubes(c_l, weighting='land').weight_unit(0),
+         df_nob.weight_unit(0),
+         GriddedDataFrame.from_cubes(rect_cube(lat, lon), weights=[np.ones(lat.size * lon.size)]).weight_unit(0),
+         GriddedDataFrame.from_cubes(rect_cube(lat, lon), weighting='unweighted').weight_unit(0),
+         df10.weight_unit('nao')]
+print(ok(units == ['m2', 'relative', 'custom', None, None]),
+      "weight_unit: 'm2' (land, from areas in m2), 'relative' (cos(latitude)), 'custom', None (unweighted), None (an index)")
+# Grid.rectilinear: computed areas in m2; given areas in the unit given (default: relative)
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    g_c = Grid.rectilinear(lat, lon)
+g_g = Grid.rectilinear(lat, lon, cell_area=aw, area_unit='m2')
+g_r = Grid.rectilinear(lat, lon, cell_area=aw)
+print(ok(g_c.area_unit == 'm2' and g_g.area_unit == 'm2' and g_r.area_unit is None),
+      "Grid.rectilinear: computed areas in m2; given areas 'm2' if said so, else relative")
+try:
+    Grid.rectilinear(lat, lon, cell_area=aw, area_unit='km2'); print("FAIL area_unit 'km2' accepted")
+except ValueError:
+    print("OK  area_unit other than 'm2' or None: refused")

@@ -56,10 +56,12 @@ dimension (time steps, several patterns) comes first, as `...`:
 Cell areas, used for column_weights: a cell measure named 'cell_area' if the cube has one
 (e.g. areacella / areacello), or else its only cell measure with measure='area'. Otherwise,
 with a warning naming the source (iris can drop cell measures, e.g. in cube arithmetic): on
-rectilinear and rotated-pole grids, the exact relative area of each cell from its bounds
-(guessed from the points if missing); on curvilinear and unstructured grids with cell
-bounds, the area of each cell on the sphere from its corners; otherwise cos(latitude), which
-ignores differences in cell size.
+rectilinear and rotated-pole grids, the exact area of each cell from its bounds (guessed from
+the points if missing); on curvilinear and unstructured grids with cell bounds, the area of
+each cell on the sphere from its corners; otherwise cos(latitude), which ignores differences
+in cell size. Areas are in m2 where known (a cell measure in area units, converted; areas
+computed on a sphere of iris's default Earth radius); cos(latitude), and a cell measure
+whose units are not an area, give relative weights (Grid.area_unit None).
 
 Checking that a cube is on a variable's grid (gridded_data_to_vector): every gridpoint must lie
 within 2% (adjustable: tolerance=...) of the distance to its nearest neighbouring gridpoint,
@@ -117,6 +119,8 @@ from tigramite.data_processing import DataFrame
 
 __all__ = ["Grid", "GriddedDataFrame"]
 
+EARTH_RADIUS = 6367470.0         # m: iris's default spherical Earth radius (as in iris's
+                                # area_weights), for areas computed on the sphere
 POINT_TOLERANCE_DEG = 0.005     # default for one-point grids without bounds: how close positions
                                 # must be (in degrees); covers coordinates rounded to 2 decimals
 
@@ -319,8 +323,9 @@ def _has_location(cube):
 
 
 def _band_and_width(blat, blon):
-    """Relative extent of cells bounded by two latitudes and two longitudes, on the unit
-    sphere: the product of a row's band and a column's width is the exact area of their cell.
+    """Extent (m) of cells bounded by two latitudes and two longitudes, on a sphere of radius
+    EARTH_RADIUS: a band is R (sin(lat1) - sin(lat0)) and a width R (lon1 - lon0), so the
+    product of a row's band and a column's width is the exact area (m2) of their cell.
     Returns the bands (n_lat,) and the widths (n_lon,); either is None if its bounds are.
 
     Inputs:
@@ -330,9 +335,9 @@ def _band_and_width(blat, blon):
     band = width = None
     if blat is not None:
         blat = np.deg2rad(np.clip(blat, -90.0, 90.0))
-        band = np.abs(np.sin(blat[:, 1]) - np.sin(blat[:, 0]))
+        band = EARTH_RADIUS * np.abs(np.sin(blat[:, 1]) - np.sin(blat[:, 0]))
     if blon is not None:
-        width = np.abs(np.diff(np.deg2rad(blon), axis=1)).ravel()
+        width = EARTH_RADIUS * np.abs(np.diff(np.deg2rad(blon), axis=1)).ravel()
     return band, width
 
 
@@ -543,9 +548,11 @@ def _metadata_copy(cube):
 
 
 def _rectilinear_area(cube, dims, la, lo):
-    """Exact relative cell area (unit sphere) from the cells' bounds, guessed if missing.
-    Valid on rectilinear grids and, since rotating the sphere preserves area, on rotated ones.
-    Returns the areas, flattened in `dims` order, and True if any bounds were guessed.
+    """Exact cell area (m2) from the cells' bounds, guessed if missing; relative weights where a
+    coordinate is a scalar without bounds (nothing to guess from). Valid on rectilinear grids
+    and, since rotating the sphere preserves area, on rotated ones.
+    Returns the areas, flattened in `dims` order, True if any bounds were guessed, and their
+    unit: 'm2', or None for relative weights (as Grid's area_unit).
 
     Inputs:
         cube: iris cube on a rectilinear, rotated-pole or one-point grid.
@@ -568,6 +575,7 @@ def _rectilinear_area(cube, dims, la, lo):
         guessed.append(coord.name())
         return c.bounds
     band, width = _band_and_width(bounds(la), bounds(lo))
+    unit = "m2" if band is not None and width is not None else None   # m2 only if both are from bounds
     if band is None:                                     # a single latitude: only relative weights
         band = np.cos(np.deg2rad(la.points.ravel()[:1]))
     if width is None:
@@ -582,28 +590,38 @@ def _rectilinear_area(cube, dims, la, lo):
         area = np.outer(band, width).ravel()
     else:
         area = np.outer(width, band).ravel()
-    return area, bool(guessed)
+    return area, bool(guessed), unit
 
 
 def _cell_area_measure(cube, dims):
-    """Per-gridpoint values of the cube's cell-area measure, flattened in `dims` order, or None.
-    The measure is the one named 'cell_area' (as iris names e.g. an areacella read from a CMIP
-    file), or else the only cell measure with measure='area' (e.g. one with just a var_name).
+    """Per-gridpoint values of the cube's cell-area measure, flattened in `dims` order, and their
+    unit ('m2', or None for relative weights, as Grid's area_unit); (None, None) without a
+    usable measure. The measure is the one named
+    'cell_area' (as iris names e.g. an areacella read from a CMIP file), or else the only cell
+    measure with measure='area' (e.g. one with just a var_name). Values in area units (e.g. km2)
+    are converted to m2; other units give relative weights, with a warning.
 
     Inputs:
         cube: iris cube.
         dims: the cube's horizontal dimensions, in cube order (from _horizontal)."""
     found = cube.cell_measures("cell_area") or [m for m in cube.cell_measures() if m.measure == "area"]
     if not found:
-        return None
+        return None, None
     if len(found) > 1:
         warnings.warn(f"cube {cube.name()!r} has {len(found)} area cell measures "
                       f"({', '.join(m.name() for m in found)}) and none named 'cell_area', so it is "
                       "unclear which holds the cell areas; none is used")
-        return None
+        return None, None
     cm = found[0]
-    return _on_horizontal(cube, _as_float(cm.data), cube.cell_measure_dims(cm), dims,
-                          f"cell_area measure {cm.name()!r}")
+    values = _on_horizontal(cube, _as_float(cm.data), cube.cell_measure_dims(cm), dims,
+                            f"cell_area measure {cm.name()!r}")
+    if values is None:
+        return None, None
+    if cm.units.is_convertible("m2"):
+        return cm.units.convert(values, "m2"), "m2"
+    warnings.warn(f"cube {cube.name()!r}: its cell_area measure {cm.name()!r} has units "
+                  f"{str(cm.units)!r}, not an area unit, so its values are used as relative weights")
+    return values, None
 
 
 def _unit_vectors(lat, lon):
@@ -616,11 +634,11 @@ def _unit_vectors(lat, lon):
 
 
 def _polygon_area(vlat, vlon):
-    """Area of each cell on the unit sphere from its corners, as the sum of the spherical
-    triangles fanning out from its first corner (Van Oosterom & Strackee 1983). Exact for
-    convex cells whose sides are great-circle arcs; sides along latitude circles are taken as
-    great-circle arcs, which changes the area slightly (about 1e-4 relative for 2-degree
-    cells, less for smaller ones). A corner listed twice (e.g. at a pole) adds nothing.
+    """Area (m2) of each cell on a sphere of radius EARTH_RADIUS from its corners, as the sum
+    of the spherical triangles fanning out from its first corner (Van Oosterom & Strackee
+    1983). Exact for convex cells whose sides are great-circle arcs; sides along latitude
+    circles are taken as great-circle arcs, which changes the area slightly (about 1e-4
+    relative for 2-degree cells, less for smaller ones). A corner listed twice (e.g. at a pole) adds nothing.
 
     Inputs:
         vlat, vlon: the corners' latitudes and longitudes in degrees (n_points, n_corners), in
@@ -633,8 +651,8 @@ def _polygon_area(vlat, vlon):
         b, c = V[:, i], V[:, i + 1]
         triple = np.einsum("ij,ij->i", a, np.cross(b, c))
         denom = 1.0 + np.einsum("ij,ij->i", a, b) + np.einsum("ij,ij->i", b, c) + np.einsum("ij,ij->i", c, a)
-        area += 2.0 * np.abs(np.arctan2(triple, denom))
-    return area
+        area += 2.0 * np.abs(np.arctan2(triple, denom))   # on the unit sphere
+    return area * EARTH_RADIUS ** 2
 
 
 def _angle_between(u, v):
@@ -665,6 +683,9 @@ class Grid:
         default the shape of lat.
     cell_area : array, optional
         Area of each gridpoint's cell (any units); if None, cos(latitude), with a warning.
+    area_unit : str, optional
+        'm2' if cell_area is in m2 (from_cube and rectilinear set it when they know it); None
+        (default) for relative weights or unknown units.
     template : iris cube, optional
         A cube with only the spatial dimensions, used to build result cubes.
     kind : str, optional
@@ -685,6 +706,8 @@ class Grid:
     ----------
     lat, lon, cell_area : array (n_full,)
         As given, flattened.
+    area_unit : str or None
+        As given ('m2' or None).
     shape, template, kind, vertices
         As given (shape as a tuple).
     land_fraction : array (n_full,) or None
@@ -708,7 +731,7 @@ class Grid:
     """
 
     def __init__(self, lat, lon, shape=None, cell_area=None, template=None, kind=None, vertices=None,
-                 land_fraction=None, weighting=None, weights=None):
+                 land_fraction=None, weighting=None, weights=None, area_unit=None):
         """Inputs as described in the class docstring."""
         self.lat = np.asarray(lat, float).ravel()
         self.lon = np.asarray(lon, float).ravel()
@@ -721,6 +744,10 @@ class Grid:
             warnings.warn("no cell areas given: using cos(latitude), which ignores differences in "
                           "cell size; pass a 'cell_area' cell measure or cell_area for exact weights")
             cell_area = np.cos(np.deg2rad(self.lat))
+            area_unit = None                             # relative weights
+        if area_unit not in (None, "m2"):
+            raise ValueError(f"area_unit must be 'm2' or None, not {area_unit!r}")
+        self.area_unit = area_unit
         self.cell_area = np.asarray(cell_area, float).ravel()
         if self.cell_area.size != self.lat.size:
             raise ValueError("cell_area must give one value per gridpoint")
@@ -748,6 +775,17 @@ class Grid:
         self.source = None                # ... for each gridpoint, the gridpoint holding its value
         self.merged_area = None           # ... summed area of the copies a kept gridpoint stands for
         self._spacing = None              # cache of spacing(): distance to the nearest gridpoint
+
+    @property
+    def weight_unit(self):
+        """The unit of the weights: 'm2' for areas in m2 (weighting 'area', 'land' or 'ocean'
+        with area_unit 'm2'), 'relative' for areas without a known unit (e.g. cos(latitude)),
+        'custom' for custom weights, or None for weighting 'unweighted'."""
+        if self.weighting == "unweighted":
+            return None
+        if self.weighting == "custom":
+            return "custom"
+        return "m2" if self.area_unit == "m2" else "relative"
 
     def set_weighting(self, weighting=None, weights=None):
         """Choose the weight of each gridpoint, used by GriddedDataFrame.column_weights (e.g. as
@@ -800,15 +838,16 @@ class Grid:
 
     @classmethod
     def rectilinear(cls, lat, lon, cell_area=None, land_fraction=None, weighting=None,
-                    weights=None):
+                    weights=None, area_unit=None):
         """Grid of a regular lat-lon grid from its 1D axes (latitude-major order), with cell
-        corners guessed halfway between the points. Without cell_area, exact relative areas
-        are computed from those corners, with a warning.
+        corners guessed halfway between the points. Without cell_area, exact areas (m2) are
+        computed from those corners, with a warning.
 
         Inputs:
             lat, lon: the 1D axes of latitudes and longitudes in degrees, at least two each.
             cell_area: areas (n_lat, n_lon) or flattened, any units; None to compute them.
-            land_fraction, weighting, weights: as in the class docstring."""
+            land_fraction, weighting, weights, area_unit: as in the class docstring (area_unit
+                only with cell_area)."""
         lat, lon = np.asarray(lat, float), np.asarray(lon, float)
         LAT, LON = np.meshgrid(lat, lon, indexing="ij")  # latitude and longitude of every gridpoint
 
@@ -826,6 +865,7 @@ class Grid:
             band, width = _band_and_width(np.column_stack([le[:-1], le[1:]]),
                                           np.column_stack([oe[:-1], oe[1:]]))
             cell_area = np.outer(band, width)
+            area_unit = "m2"
             warnings.warn("Grid.rectilinear: no cell_area given: cell areas are computed from cell "
                           "edges guessed halfway between the gridpoints")
         # each cell's lower latitude B0 and longitude O0, and upper latitude B1 and longitude O1
@@ -837,7 +877,7 @@ class Grid:
         vlon = np.stack([O0, O1, O1, O0], axis=-1).reshape(-1, 4)
         return cls(LAT, LON, shape=LAT.shape, cell_area=cell_area, kind="rectilinear",
                    vertices=(vlat, vlon), land_fraction=land_fraction, weighting=weighting,
-                   weights=weights)
+                   weights=weights, area_unit=area_unit)
 
     @classmethod
     def from_cube(cls, cube, weighting=None, weights=None):
@@ -853,19 +893,19 @@ class Grid:
         # lat, lon: true latitude and longitude of each gridpoint (flattened data)
         # dims: the horizontal dimensions (cube order); shape: their sizes; kind: e.g. 'rectilinear'
         # la, lo: the latitude and longitude coordinates; rotated: the rotated pole, or None
-        area = _cell_area_measure(cube, dims)                 # from a cell measure, or None
+        area, unit = _cell_area_measure(cube, dims)           # from a cell measure, or None
         vertices = _vertices(cube, dims, kind, la, lo, rotated)   # cell corners, or None
         if area is None:
             # no usable cell measure: say where the areas come from instead
             if kind in ("rectilinear", "rotated", "point"):
-                area, guessed = _rectilinear_area(cube, dims, la, lo)
+                area, guessed, unit = _rectilinear_area(cube, dims, la, lo)
                 source = ("computed from cell bounds guessed from the gridpoints" if guessed
                           else "computed from the cell bounds")
             elif vertices is not None:
-                area = _polygon_area(*vertices)
+                area, unit = _polygon_area(*vertices), "m2"
                 source = "computed from the cell corners (the coordinates' bounds)"
             else:
-                area = np.cos(np.deg2rad(lat))
+                area, unit = np.cos(np.deg2rad(lat)), None
                 source = "cos(latitude), which ignores differences in cell size"
             warnings.warn(f"cube {cube.name()!r} has no usable cell-area measure (iris can "
                           "drop cell measures, e.g. in cube arithmetic; re-attach one with "
@@ -878,7 +918,7 @@ class Grid:
         template = template[tuple(slice(None) if d in hdims else 0 for d in range(template.ndim))]
         return cls(lat, lon, shape=shape, cell_area=area, template=template, kind=kind,
                    vertices=vertices, land_fraction=_land_fraction(cube, dims),
-                   weighting=weighting, weights=weights)
+                   weighting=weighting, weights=weights, area_unit=unit)
 
     @property
     def spacing(self):
@@ -1654,7 +1694,8 @@ class GriddedDataFrame(DataFrame):
         cell area by default; see Grid.set_weighting), or for a column that stands for several
         merged copies (e.g. a pole row), their summed weights (e.g. the land area of the polar
         cap). Each column of a non-spatial variable (e.g. an index, or k principal components)
-        gets weight 1.
+        gets weight 1. Areas are in m2 where known, otherwise relative (see weight_unit); land
+        and ocean weighting multiply them by a fraction; custom weights are as given.
 
         Input:
             var: the variable, by index or by name."""
@@ -1665,6 +1706,27 @@ class GriddedDataFrame(DataFrame):
         w = np.zeros(grid.n_full)
         np.add.at(w, grid.source[grid.valid], grid.weights[grid.valid])
         return w[grid.kept]
+
+    def is_weighted(self, var):
+        """Whether variable `var` was given weights on purpose: True for a gridded variable whose
+        weighting is not 'unweighted' (e.g. 'area', 'land', 'ocean', or custom weights), even if
+        its weights happen to be equal; False for 'unweighted' and for non-spatial variables.
+        Used by tigramite's Models to warn when a data_transform cannot take the weights.
+
+        Input:
+            var: the variable, by index or by name."""
+        return self.weight_unit(var) is not None
+
+    def weight_unit(self, var):
+        """The unit of variable `var`'s column weights: 'm2' (areas in m2), 'relative' (areas
+        without a known unit, e.g. cos(latitude)), 'custom' (custom weights), or None (weighting
+        'unweighted', or a non-spatial variable). Weights of the same unit can be compared
+        between variables (see Grid.weight_unit).
+
+        Input:
+            var: the variable, by index or by name."""
+        v = self._var_index(var)
+        return self.grids[v].weight_unit if v in self.grids.keys() else None
 
     def column_coords(self, var):
         """True (lat, lon) of each column of variable `var` (index or name); for merged copies,
