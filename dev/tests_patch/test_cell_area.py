@@ -4,8 +4,8 @@ rectilinear grids, areas on the sphere from the cell corners on curvilinear and 
 grids, area measures found by measure='area', a cell measure that does not span the horizontal
 dimensions, a cell measure that varies along time, and Grid.rectilinear without cell_area; and
 the weighting of columns ('area', 'land', 'ocean' from a land or sea area fraction, or custom),
-including gridpoints of weight 0 and a land fraction that varies along time. Each check prints
-OK or FAIL."""
+including gridpoints of weight 0, a land fraction that varies along time, and the weights of
+non-spatial variables. Each check prints OK or FAIL."""
 import os, sys; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import _setup
 import warnings
 
@@ -245,3 +245,13 @@ with warnings.catch_warnings(record=True) as w:
 said = [str(x.message) for x in w if "varies along" in str(x.message)]
 print(ok(len(said) == 2 and np.allclose(g9.cell_area, aw2.ravel()) and np.allclose(g9.land_fraction, lf2.ravel())),
       "cell measure and land fraction varying along time: first time step used, with a warning for each")
+
+# ---------- 10. column_weights of non-spatial variables -----------------------------------------
+# a field, an index and 3 principal components: every column of a non-spatial variable gets
+# weight 1, by index or by name
+idx = iris.cube.Cube(rng.normal(size=T), var_name='nao', dim_coords_and_dims=[(tcoord(), 0)])
+pcs = iris.cube.Cube(rng.normal(size=(T, 3)), var_name='pcs', dim_coords_and_dims=[(tcoord(), 0)])
+df10 = GriddedDataFrame.from_cubes([rect_cube(lat, lon), idx, pcs])
+print(ok(np.array_equal(df10.column_weights(1), [1.]) and np.array_equal(df10.column_weights('pcs'), [1., 1., 1.])
+         and df10.column_weights(0).shape == (lat.size * lon.size,)),
+      "non-spatial variables: weight 1 per column (index: 1 column, 3 PCs: 3 columns); the field as before")

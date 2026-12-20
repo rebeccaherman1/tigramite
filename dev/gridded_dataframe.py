@@ -1653,11 +1653,15 @@ class GriddedDataFrame(DataFrame):
         PartialOutLowRank: the weight of its gridpoint as chosen with the Grid's weighting (the
         cell area by default; see Grid.set_weighting), or for a column that stands for several
         merged copies (e.g. a pole row), their summed weights (e.g. the land area of the polar
-        cap).
+        cap). Each column of a non-spatial variable (e.g. an index, or k principal components)
+        gets weight 1.
 
         Input:
-            var: a gridded variable, by index or by name."""
-        grid = self._grid(var)
+            var: the variable, by index or by name."""
+        v = self._var_index(var)
+        if v not in self.grids.keys():                   # non-spatial: no grid, so no area
+            return np.ones(int(self.vector_lengths[v]))
+        grid = self._grid(v)
         w = np.zeros(grid.n_full)
         np.add.at(w, grid.source[grid.valid], grid.weights[grid.valid])
         return w[grid.kept]
