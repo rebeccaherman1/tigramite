@@ -8,7 +8,10 @@ X columns read automatically from the array tigramite builds, and these choices:
   * the rank can be tuned by blocked CV or fixed by you; the same for the effect-step alpha;
   * the alpha of the two adjustment regressions is tuned by blocked CV or by leave-one-out;
   * all ridge fits go through one SVD per data split, so the cost stays manageable when the
-    number of gridpoints is much larger than the number of years.
+    number of gridpoints is much larger than the number of years;
+  * optionally, the effect weights of a gridded X are kept smooth in space by a roughness
+    penalty on differences between neighboring gridpoints, with its length scale tuned by the
+    same blocked CV as alpha and rank (see fit_total_effect_lowrank, smoothness='grid').
 
 Usage
 -----
@@ -18,6 +21,7 @@ Usage
     fit_total_effect_lowrank(ce, tdf, data_transform=dt)                          # rank tuned
     fit_total_effect_lowrank(ce, tdf, data_transform=dt,
                              estimator=PartialOutLowRank(rank=2))                 # rank fixed
+    fit_total_effect_lowrank(ce, tdf, data_transform=dt, smoothness='grid')       # smooth weights
     effect = ce.predict_total_effect(intervention_data=I, transform_interventions_and_prediction=True)
 
     est = ce.model.fit_results['model']     # the fitted estimator
@@ -44,6 +48,18 @@ cross-fitted residuals R_Y = Y - m_Y(W), R_X = X - m_X(W) by ridge, then project
 directions of Y-space that carry most of the fitted signal (reduced rank). tigramite predicts
     E[Y | do(X = x), W] = m_Y(W) + (x - m_X(W)) @ B + offset
 and averages over the observed W.
+
+With a roughness matrix R (n_x, n_x), the ridge penalty alpha * |b|^2 on each column b of B
+becomes alpha * b' (I + length^2 R)^p b, with p = smoothness_order. grid_roughness builds R for
+a gridded X so that, for p = 1, the penalty is alpha times a constant times a discretization of
+integral of (rho^2 + length^2 |grad rho|^2) dA, where rho is the effect per unit of X per unit
+of (ocean) area and length is in km (p = 2: the second-order version, (I + length^2 R)^2).
+This is ridge plus a graph-Laplacian penalty (GraphNet without its L1 term: Grosenick et al. 2013,
+doi:10.1016/j.neuroimage.2012.12.062), with the lumped mass and stiffness matrices of Lindgren,
+Rue and Lindstrom 2011 (doi:10.1111/j.1467-9868.2011.00777.x): p = 1 and p = 2 are their
+precision matrices for SPDE order 1 and 2 with kappa = 1 / length (Matern smoothness 0 and 1 in
+two dimensions). It is fitted as ordinary ridge on X @ Q diag(f), with R = Q diag(lam) Q' and
+f = (1 + length^2 lam)^(-p/2), so length = 0 is exactly the fit without smoothing.
 """
 
 import numpy as np
@@ -51,9 +67,12 @@ from copy import deepcopy
 from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.model_selection import KFold
 
-__all__ = ["PartialOutLowRank", "fit_total_effect_lowrank", "effect_to_cubes", "pooled_alpha_rank"]
+__all__ = ["PartialOutLowRank", "fit_total_effect_lowrank", "effect_to_cubes", "pooled_alpha_rank",
+           "grid_roughness"]
 
 DEFAULT_ALPHAS = np.logspace(-3, 5, 33)
+DEFAULT_LENGTHS = [0.0, 125.0, 250.0, 500.0, 1000.0, 2000.0]   # km, for grid_roughness's R
+EARTH_RADIUS_KM = 6371.0
 
 
 # --------------------------------------------------------------------------------------------
@@ -190,6 +209,20 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         Optional weights of the Y columns, e.g. cos(latitude) of each PSL gridpoint, so that
         the choice of rank, of the channel patterns and of the alphas counts area rather than
         gridpoints. None: every Y column counts equally.
+    roughness : (n_x, n_x) symmetric positive semi-definite matrix (dense or scipy.sparse) or None
+        Roughness penalty R of the effect weights, in the units of the X columns the estimator
+        sees (see the module docstring). Leave None and use fit_total_effect_lowrank with
+        smoothness='grid', which builds it with grid_roughness. None: no smoothing (plain
+        ridge, as before).
+    lengths : list of float or None
+        Candidate length scales (km for grid_roughness's R) when length is None and roughness
+        is given; 0 means no smoothing. None: DEFAULT_LENGTHS.
+    length : float or None
+        None: chosen by blocked CV from `lengths`. float: fixed (e.g. the length_ of an earlier
+        fit, to bootstrap with fixed hyperparameters).
+    smoothness_order : {1, 2}
+        p in the penalty b' (I + length^2 R)^p b: 1 penalizes squared gradients; 2 is the
+        second-order (Matern smoothness 1) version, which penalizes roughness more strongly.
 
     Fitted attributes
     -----------------
@@ -202,9 +235,13 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
     channel_strengths_ : (k,)    how much fitted (residual) Y variance each channel carries,
                      as singular values of the fitted values; ordered strongest first.
     rank_, alpha_  : chosen (or fixed) rank and effect-step alpha.
-    cv_scores_     : CV error grid (len(alphas), len(ranks)) when anything was tuned.
+    length_        : chosen (or fixed) length scale; None without roughness.
+    cv_scores_     : CV error grid (len(alphas), len(ranks)) when anything was tuned; with
+                     roughness, (len(lengths), len(alphas), len(ranks)).
     cv_alphas_, cv_ranks_ : the candidate alphas and ranks that label the rows and columns of
                      cv_scores_ (used by pooled_alpha_rank).
+    cv_lengths_    : the candidate lengths that label the first axis of cv_scores_ (None
+                     without roughness).
     nuisance_alpha_y_, nuisance_alpha_x_ : alphas of E[Y|W] and E[X|W] (None if W is empty).
     """
 
@@ -212,7 +249,8 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
     # notebook) compares each default with a placeholder, which fails for a numpy array.
     def __init__(self, n_x=None, rank=None, ranks=None, alpha=None, alphas=None,
                  nuisance_alphas=None, nuisance_alpha_y=None, nuisance_alpha_x=None,
-                 nuisance_cv="blocked", n_splits=5, y_weights=None):
+                 nuisance_cv="blocked", n_splits=5, y_weights=None, roughness=None, lengths=None,
+                 length=None, smoothness_order=2):
         """Inputs: as described under Parameters in the class docstring."""
         self.n_x = n_x
         self.rank = rank
@@ -225,6 +263,10 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         self.nuisance_cv = nuisance_cv
         self.n_splits = n_splits
         self.y_weights = y_weights
+        self.roughness = roughness
+        self.lengths = lengths
+        self.length = length
+        self.smoothness_order = smoothness_order
 
     # ---- fitting ---------------------------------------------------------------------------
 
@@ -260,6 +302,41 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         if not ranks:
             raise ValueError(f"no candidate rank between 1 and {max_rank}")
         return ranks
+
+    def _smoothing_basis(self):
+        """Eigenvectors Q and non-negative eigenvalues lam of the roughness matrix, and the
+        candidate lengths; (None, None, [None]) without roughness."""
+        if self.roughness is None:
+            if self.length is not None or self.lengths is not None:
+                raise ValueError("length or lengths is set but roughness is None; use "
+                                 "fit_total_effect_lowrank(..., smoothness='grid') or pass roughness")
+            return None, None, [None]
+        R = self.roughness.toarray() if hasattr(self.roughness, "toarray") else np.asarray(self.roughness, float)
+        if R.shape != (self.n_x, self.n_x):
+            raise ValueError(f"roughness has shape {R.shape}, but X has {self.n_x} columns")
+        if not np.allclose(R, R.T, rtol=0, atol=1e-10 * max(np.abs(R).max(), 1e-300)):
+            raise ValueError("roughness must be symmetric")
+        lam, Q = np.linalg.eigh(R)
+        if lam.min() < -1e-8 * max(lam.max(), 1e-300):
+            raise ValueError("roughness must be positive semi-definite")
+        lam = np.clip(lam, 0.0, None)                           # rounding below 0
+        if self.smoothness_order not in (1, 2):
+            raise ValueError("smoothness_order must be 1 or 2")
+        if self.length is not None:
+            lengths = [float(self.length)]
+        else:
+            lengths = [float(l) for l in (DEFAULT_LENGTHS if self.lengths is None else self.lengths)]
+        if not lengths or min(lengths) < 0:
+            raise ValueError("lengths must be a non-empty list of values >= 0")
+        return Q, lam, lengths
+
+    def _length_factors(self, lam, length):
+        """Column factors f = (1 + length^2 lam)^(-p/2) of X @ Q for one length scale.
+
+        Inputs:
+            lam: eigenvalues of the roughness matrix (n_x,).
+            length: the length scale."""
+        return (1.0 + length ** 2 * lam) ** (-self.smoothness_order / 2.0)
 
     def _residuals(self, Xb, W, Y, w):
         """Cross-fitted residuals of Y and X on W, and the full-data adjustment model.
@@ -331,37 +408,56 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         else:
             alphas = DEFAULT_ALPHAS if self.alphas is None else self.alphas
 
-        # ---- tune (alpha, rank) of the effect step by blocked CV on the residuals ------------
+        # Smoothing: ridge on RX @ Q diag(f) is ridge on RX with the penalty b' (I + l^2 R)^p b
+        # (Q rotates, f rescales; ridge does not change under the rotation, so the CV works in
+        # the rotated coordinates). Without roughness, design(None) is RX itself.
+        Q, lam, lengths = self._smoothing_basis()
+        RXq = None if Q is None else RX @ Q
+
+        def design(l):
+            # The effect-step predictors for length scale l (None: no smoothing).
+            # Input:
+            #   l: the length scale, or None.
+            return RX if l is None else RXq * self._length_factors(lam, l)
+
+        # ---- tune (length, alpha, rank) of the effect step by blocked CV on the residuals ---
         self.cv_scores_ = None
         self.cv_alphas_, self.cv_ranks_ = np.array(alphas), np.array(ranks)
-        if len(alphas) > 1 or len(ranks) > 1:
-            scores = np.zeros((len(alphas), len(ranks)))
+        self.cv_lengths_ = None if Q is None else np.array(lengths)
+        if len(alphas) > 1 or len(ranks) > 1 or len(lengths) > 1:
+            scores = np.zeros((len(lengths), len(alphas), len(ranks)))
             for tr, te in _blocked_folds(n, self.n_splits):
-                path = _RidgePath(RX[tr], RY[tr])
-                P = path.project(RX[te])
-                for i, a in enumerate(alphas):
-                    _, _, Vt = np.linalg.svd(path.fitted_centred(a) * s_w, full_matrices=False)
-                    pred_c = (path.predict_proj(P, a) - path.mY) * s_w      # weighted, centred
-                    target = (RY[te] - path.mY) * s_w
-                    for j, k in enumerate(ranks):
-                        Vk = Vt[:k]
-                        scores[i, j] += np.mean((target - pred_c @ Vk.T @ Vk) ** 2) / self.n_splits
-            self.cv_scores_ = scores
-            i, j = np.unravel_index(np.argmin(scores), scores.shape)
-            self.alpha_, self.rank_ = alphas[i], ranks[j]
+                for h, l in enumerate(lengths):
+                    A = design(l)
+                    path = _RidgePath(A[tr], RY[tr])
+                    P = path.project(A[te])
+                    for i, a in enumerate(alphas):
+                        _, _, Vt = np.linalg.svd(path.fitted_centred(a) * s_w, full_matrices=False)
+                        pred_c = (path.predict_proj(P, a) - path.mY) * s_w      # weighted, centred
+                        target = (RY[te] - path.mY) * s_w
+                        for j, k in enumerate(ranks):
+                            Vk = Vt[:k]
+                            scores[h, i, j] += np.mean((target - pred_c @ Vk.T @ Vk) ** 2) / self.n_splits
+            self.cv_scores_ = scores if Q is not None else scores[0]
+            h, i, j = np.unravel_index(np.argmin(scores), scores.shape)
+            self.length_, self.alpha_, self.rank_ = lengths[h], alphas[i], ranks[j]
         else:
-            self.alpha_, self.rank_ = alphas[0], ranks[0]
+            self.length_, self.alpha_, self.rank_ = lengths[0], alphas[0], ranks[0]
 
         # ---- final effect step on all residuals --------------------------------------------
-        path = _RidgePath(RX, RY)
+        path = _RidgePath(design(self.length_), RY)
         _, sv, Vt = np.linalg.svd(path.fitted_centred(self.alpha_) * s_w, full_matrices=False)
         k = min(self.rank_, Vt.shape[0])
         Vk = Vt[:k]
         M = (path.shrink(self.alpha_)[:, None] * path.UtY) * s_w @ Vk.T        # (r, k)
-        self.x_maps_ = path.Vt.T @ M                                           # (n_x, k)
+        maps = path.Vt.T @ M                                                   # (n_x, k), in design units
+        if Q is None:
+            self.x_maps_ = maps
+        else:                                                                  # back to the X columns
+            self.x_maps_ = Q @ (self._length_factors(lam, self.length_)[:, None] * maps)
         self.y_patterns_ = Vk / s_w                                            # (k, n_y)
         self.channel_strengths_ = sv[:k]
-        self.residual_offset_ = path.mY - path.mA @ self.x_maps_ @ self.y_patterns_
+        self.residual_offset_ = path.mY - RX.mean(0) @ self.x_maps_ @ self.y_patterns_
         return self
 
     @property
@@ -419,7 +515,97 @@ def _count_leading_columns(ce):
     return ce.model.get_transformed_length('X' if ce.model.X_as_predictor else 'S')
 
 
-def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None, **kwargs):
+def grid_roughness(dataframe, var):
+    """Roughness matrix R (sparse, n_cols x n_cols) of a gridded variable's columns, for
+    PartialOutLowRank's roughness: b' R b = sum over pairs of neighboring gridpoints of
+    w_pair * (b_i / sqrt(w_i) - b_j / sqrt(w_j))^2 / d_ij^2, where b are the coefficients of the
+    scaled columns, w the column weights normalized to mean 1 (as StandardTotalVarianceScaler
+    normalizes them), w_pair = (w_i + w_j) / 2 and d_ij the great-circle distance (km) between
+    the two gridpoints. With StandardTotalVarianceScaler's scale c / sqrt(w), b / sqrt(w) is
+    proportional to the effect per unit of X per unit of (ocean) area, so b' R b is a
+    discretized integral of its squared gradient, comparable with the ridge term |b|^2 (see the
+    module docstring); w_pair / d^2 is the lumped finite-element (stiffness) weight of the
+    Laplacian on a rectangular cell.
+
+    Neighbors are gridpoints next to each other along either index of a rectilinear or
+    rotated-pole grid, among the variable's columns: dropped gridpoints (land, masked) break
+    the link, and merged copies (e.g. a repeated longitude) count as their column. Longitude
+    wraps around only on a global rectilinear grid.
+
+    Inputs:
+        dataframe: a GriddedDataFrame.
+        var: the variable, by index or by name.
+    Returns a scipy.sparse.csr_matrix."""
+    from scipy import sparse
+    grid = dataframe._grid(var)
+    if grid.kind not in ("rectilinear", "rotated") or len(grid.shape) != 2:
+        # TODO (general): curvilinear (e.g. tripolar) and unstructured grids need their own
+        # neighbor rules (fold, wrap, shared cell corners)
+        raise NotImplementedError(f"grid_roughness handles rectilinear and rotated-pole 2-D grids, "
+                                  f"not kind={grid.kind!r} with shape {grid.shape}")
+    n_full = grid.n_full
+    col = np.full(n_full, -1)                                   # column of each gridpoint (-1: dropped)
+    col[grid.kept] = np.arange(int(grid.kept.sum()))
+    col[grid.valid] = col[grid.source[grid.valid]]              # copies count as their column
+    idx = np.arange(n_full).reshape(grid.shape)
+    pairs = [(idx[1:, :].ravel(), idx[:-1, :].ravel()), (idx[:, 1:].ravel(), idx[:, :-1].ravel())]
+    if grid.kind == "rectilinear":                              # wrap a global longitude axis
+        LAT, LON = grid.lat.reshape(grid.shape), np.mod(grid.lon.reshape(grid.shape), 360.0)
+        for ax in (0, 1):
+            other = 1 - ax
+            if np.allclose(np.diff(LAT, axis=ax), 0) and grid.shape[ax] > 2:   # longitude varies along ax
+                lon1 = np.sort(np.unique(np.round(np.take(LON, 0, axis=other), 6)))
+                step = np.median(np.diff(lon1))
+                if abs(lon1.size * step - 360.0) < 0.5 * step:
+                    first, last = np.take(idx, 0, axis=ax).ravel(), np.take(idx, -1, axis=ax).ravel()
+                    pairs.append((first, last))
+    a = np.concatenate([p[0] for p in pairs])
+    b = np.concatenate([p[1] for p in pairs])
+    ca, cb = col[a], col[b]
+    ok = (ca >= 0) & (cb >= 0) & (ca != cb)
+    a, b, ca, cb = a[ok], b[ok], ca[ok], cb[ok]
+    lo_, hi_ = np.minimum(ca, cb), np.maximum(ca, cb)           # one edge per pair of columns
+    _, first = np.unique(lo_ * (col.max() + 1) + hi_, return_index=True)
+    a, b, ca, cb = a[first], b[first], ca[first], cb[first]
+    la1, lo1, la2, lo2 = (np.deg2rad(v) for v in (grid.lat[a], grid.lon[a], grid.lat[b], grid.lon[b]))
+    hav = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+    d = 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(hav, 0, 1)))   # great-circle distance (km)
+    if np.any(d <= 0):
+        raise ValueError("two neighboring gridpoints have the same position")
+    w = np.asarray(dataframe.column_weights(var), float)
+    w = w / w.mean()
+    g = 0.5 * (w[ca] + w[cb]) / d ** 2                          # edge weight w_pair / d^2
+    n = w.size
+    G = sparse.coo_matrix((np.concatenate([g, g, -g, -g]),
+                           (np.concatenate([ca, cb, ca, cb]), np.concatenate([ca, cb, cb, ca]))),
+                          shape=(n, n)).tocsr()                 # graph Laplacian, in density units
+    s = sparse.diags(1.0 / np.sqrt(w))
+    return (s @ G @ s).tocsr()                                  # in units of the scaled columns
+
+
+def _check_scaled_by_weight(ce, dataframe):
+    """Raise unless the fitted data_transform of the (single) X variable scales each column as
+    c / sqrt(w) with w the column weights, as StandardTotalVarianceScaler with feature_weight
+    does: grid_roughness's matrix relies on it (see its docstring).
+
+    Inputs:
+        ce: a CausalEffects fitted by fit_total_effect (the first pass, with _ColumnProbe).
+        dataframe: the GriddedDataFrame it was fitted on."""
+    var, lag = ce.listX[0]
+    fitted = ce.model.fit_results["fitted_data_transform"]
+    T = fitted.get((var, lag)) if isinstance(fitted, dict) else None   # None: no per-variable transform
+    if T is None or getattr(T, "scale_", None) is None:
+        raise ValueError("smoothness='grid' needs a per-variable data_transform with a per-column scale_ "
+                         "(StandardTotalVarianceScaler, transform_by_vector=True)")
+    w = np.asarray(dataframe.column_weights(var), float)
+    r = np.asarray(T.scale_, float) * np.sqrt(w / w.mean())
+    if r.shape != w.shape or not np.allclose(r, r[0], rtol=1e-6, atol=0):
+        raise ValueError("smoothness='grid' needs the X columns scaled as c / sqrt(column weight) (as "
+                         "StandardTotalVarianceScaler does with the dataframe's weights); this data_transform "
+                         "scales them otherwise, so the roughness penalty would not match the ridge term")
+
+
+def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None, smoothness=None, **kwargs):
     """ce.fit_total_effect(...) with a PartialOutLowRank estimator whose n_x is read from the
     predictor array tigramite actually builds (after data_transform, including per-vector
     transforms that change the number of columns). tigramite orders the predictors
@@ -435,12 +621,37 @@ def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None,
         estimator: a configured PartialOutLowRank (its n_x is set here), or None for the
             default PartialOutLowRank().
         data_transform: passed to fit_total_effect, e.g. StandardTotalVarianceScaler().
+        smoothness: None (default): the estimator's roughness as it is (None: no smoothing).
+            'grid': keep the effect weights smooth in space, with the roughness matrix built
+            from the X variable's grid by grid_roughness and the length scale (km) tuned by CV
+            from the estimator's lengths (default DEFAULT_LENGTHS); needs one gridded X variable
+            on a GriddedDataFrame, a causal path from X to Y, and a data_transform that scales
+            X as StandardTotalVarianceScaler does (checked on the fitted transform, unless every
+            candidate length is 0).
         **kwargs: further arguments of fit_total_effect (adjustment_set, mask_type, ...).
     Returns ce."""
     est = PartialOutLowRank() if estimator is None else deepcopy(estimator)
     ce.fit_total_effect(dataframe=dataframe, estimator=_ColumnProbe(), data_transform=data_transform, **kwargs)
     n_x = _count_leading_columns(ce)
     est.set_params(n_x=n_x)
+    if smoothness == "grid":
+        if not ce.model.X_as_predictor:
+            raise ValueError("smoothness='grid' needs a causal path from X to Y (X is not a predictor here)")
+        if len(ce.listX) != 1:
+            # TODO (general): several X variables (one block of R per gridded variable)
+            raise NotImplementedError("smoothness='grid' handles one X variable")
+        if est.length is not None:
+            candidates = [est.length]
+        else:
+            candidates = DEFAULT_LENGTHS if est.lengths is None else est.lengths
+        if any(float(l) != 0 for l in candidates):              # length 0 is plain ridge: any scaler works
+            _check_scaled_by_weight(ce, dataframe)
+        R = grid_roughness(dataframe, ce.listX[0][0])
+        if R.shape[0] != n_x:
+            raise RuntimeError(f"the X variable has {R.shape[0]} columns but tigramite passes {n_x}")
+        est.set_params(roughness=R)
+    elif smoothness is not None:
+        raise ValueError(f"smoothness must be None or 'grid', not {smoothness!r}")
     ce.fit_total_effect(dataframe=dataframe, estimator=est, data_transform=data_transform, **kwargs)
     if _count_leading_columns(ce) != n_x:
         raise RuntimeError("The number of X columns changed between the two passes; refusing to continue.")
@@ -589,6 +800,9 @@ def pooled_alpha_rank(estimators):
     estimators = list(estimators)
     if any(e.cv_scores_ is None for e in estimators):
         raise ValueError("every estimator must have tuned alpha and/or rank (cv_scores_ is None)")
+    if any(e.cv_scores_.ndim != 2 for e in estimators):
+        # TODO (general): pool (length, alpha, rank) for fits with a roughness penalty
+        raise NotImplementedError("pooled_alpha_rank does not handle fits with a roughness penalty yet")
     a0, r0 = estimators[0].cv_alphas_, estimators[0].cv_ranks_
     for e in estimators[1:]:
         if not (np.array_equal(e.cv_alphas_, a0) and np.array_equal(e.cv_ranks_, r0)):
