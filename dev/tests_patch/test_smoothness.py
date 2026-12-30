@@ -212,3 +212,35 @@ try:
 except ValueError as ex:
     good, msg = False, f"raised: {ex}"
 print(ok(good), f"C6 StandardScaler with lengths=[0] accepted; same fit as without smoothing ({msg})")
+
+# C7: an X without neighbors (an index: a single point with a position, or a single column
+# without a grid) gets no smoothing: smoothness='grid' warns and gives the fit without
+# smoothing, also when lengths are set (as when one args dict is used for every dataset)
+x_idx = Xs @ bump(0, 210, 6, 20) / bump(0, 210, 6, 20).sum()   # an area-mean "Nino" index
+Y_idx = np.outer(x_idx, [0.5, -0.3, 0.2, 0.4]) + Zf @ rng.normal(size=(nz, ny)) * 0.3 + rng.normal(size=(n, ny))
+point = Grid(np.array([0.0]), np.array([210.0]), shape=(), cell_area=np.array([1.0]), kind='point')
+for label, grids in [("point grid", {1: point}), ("no grid", {})]:
+    gdf_i = GriddedDataFrame(np.column_stack([Zf, x_idx, Y_idx]), vector_vars=[nz, 1, ny], grids=grids,
+                             var_names=['Z', 'X', 'Y'])
+    R0 = grid_roughness(gdf_i, 1)
+    ce_a = make_ce(); fit_total_effect_lowrank(ce_a, gdf_i, data_transform=dt)
+    ce_b = make_ce()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        fit_total_effect_lowrank(ce_b, gdf_i, data_transform=dt, smoothness='grid',
+                                 estimator=PartialOutLowRank(lengths=[0.0, 500.0]))
+    ma, mb = ce_a.model.fit_results['model'], ce_b.model.fit_results['model']
+    warned = any('no neighboring gridpoints' in str(c.message) for c in caught)
+    same = np.allclose(mb.effect_matrix_, ma.effect_matrix_, rtol=1e-12, atol=0)
+    print(ok(R0.shape == (1, 1) and R0.count_nonzero() == 0 and warned and same and mb.length_ is None
+             and mb.roughness is None),
+          f"C7 {label}: R is zero, a warning, length_ {mb.length_}, same fit as without smoothing")
+
+# C8: a non-gridded X with several columns has unknown neighbors: grid_roughness raises
+gdf_m = GriddedDataFrame(np.column_stack([Zf, Zf, Y]), vector_vars=[nz, nz, ny], grids={},
+                         var_names=['Z', 'X', 'Y'])
+try:
+    grid_roughness(gdf_m, 1); raised = False
+except ValueError as ex:
+    raised = 'not gridded' in str(ex)
+print(ok(raised), "C8 non-gridded X with 3 columns: grid_roughness raises ValueError")

@@ -62,6 +62,7 @@ two dimensions). It is fitted as ordinary ridge on X @ Q diag(f), with R = Q dia
 f = (1 + length^2 lam)^(-p/2), so length = 0 is exactly the fit without smoothing.
 """
 
+import warnings
 import numpy as np
 from copy import deepcopy
 from sklearn.base import BaseEstimator, RegressorMixin
@@ -530,14 +531,25 @@ def grid_roughness(dataframe, var):
     Neighbors are gridpoints next to each other along either index of a rectilinear or
     rotated-pole grid, among the variable's columns: dropped gridpoints (land, masked) break
     the link, and merged copies (e.g. a repeated longitude) count as their column. Longitude
-    wraps around only on a global rectilinear grid.
+    wraps around only on a global rectilinear grid. A variable at a single point (grid kind
+    'point', e.g. an area-mean index with its position) or a single-column variable without a
+    grid has no neighbors, so its R is zero.
 
     Inputs:
         dataframe: a GriddedDataFrame.
         var: the variable, by index or by name.
     Returns a scipy.sparse.csr_matrix."""
     from scipy import sparse
-    grid = dataframe._grid(var)
+    v = dataframe._var_index(var)
+    n = len(dataframe.column_weights(v))
+    if v not in dataframe.grids.keys():                         # not gridded
+        if n == 1:                                              # a single column (an index): no neighbors
+            return sparse.csr_matrix((1, 1))
+        raise ValueError(f"variable {var!r} is not gridded and has {n} columns, so its neighbors are "
+                         "unknown; pass PartialOutLowRank(roughness=...) instead")
+    grid = dataframe.grids[v]
+    if grid.kind == "point":                                    # a single gridpoint: no neighbors
+        return sparse.csr_matrix((n, n))
     if grid.kind not in ("rectilinear", "rotated") or len(grid.shape) != 2:
         # TODO (general): curvilinear (e.g. tripolar) and unstructured grids need their own
         # neighbor rules (fold, wrap, shared cell corners)
@@ -627,7 +639,9 @@ def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None,
             from the estimator's lengths (default DEFAULT_LENGTHS); needs one gridded X variable
             on a GriddedDataFrame, a causal path from X to Y, and a data_transform that scales
             X as StandardTotalVarianceScaler does (checked on the fitted transform, unless every
-            candidate length is 0).
+            candidate length is 0). An X variable without neighboring gridpoints (e.g. an index
+            at a single point) has a zero roughness matrix, so every length gives the same fit:
+            it is fitted without smoothing (length_ None), with a warning.
         **kwargs: further arguments of fit_total_effect (adjustment_set, mask_type, ...).
     Returns ce."""
     est = PartialOutLowRank() if estimator is None else deepcopy(estimator)
@@ -640,16 +654,21 @@ def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None,
         if len(ce.listX) != 1:
             # TODO (general): several X variables (one block of R per gridded variable)
             raise NotImplementedError("smoothness='grid' handles one X variable")
-        if est.length is not None:
-            candidates = [est.length]
-        else:
-            candidates = DEFAULT_LENGTHS if est.lengths is None else est.lengths
-        if any(float(l) != 0 for l in candidates):              # length 0 is plain ridge: any scaler works
-            _check_scaled_by_weight(ce, dataframe)
         R = grid_roughness(dataframe, ce.listX[0][0])
         if R.shape[0] != n_x:
             raise RuntimeError(f"the X variable has {R.shape[0]} columns but tigramite passes {n_x}")
-        est.set_params(roughness=R)
+        if R.count_nonzero() == 0:                              # no neighbors: R = 0, all lengths equal
+            warnings.warn("smoothness='grid': the X variable has no neighboring gridpoints (e.g. an index), "
+                          "so smoothing has no effect; fitting without it (length_ is None)")
+            est.set_params(roughness=None, lengths=None, length=None)
+        else:
+            if est.length is not None:
+                candidates = [est.length]
+            else:
+                candidates = DEFAULT_LENGTHS if est.lengths is None else est.lengths
+            if any(float(l) != 0 for l in candidates):          # length 0 is plain ridge: any scaler works
+                _check_scaled_by_weight(ce, dataframe)
+            est.set_params(roughness=R)
     elif smoothness is not None:
         raise ValueError(f"smoothness must be None or 'grid', not {smoothness!r}")
     ce.fit_total_effect(dataframe=dataframe, estimator=est, data_transform=data_transform, **kwargs)
