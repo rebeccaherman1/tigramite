@@ -319,7 +319,12 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         ridge, as before). The penalty adds length^2 R to the identity, so R is in units of
         1 / length^2 and fixes the unit of the lengths: grid_roughness's R is in 1/km^2
         (lengths in km); a graph Laplacian with unit edge weights gives lengths in grid steps;
-        multiplying R by c divides every length by sqrt(c).
+        multiplying R by c divides every length by sqrt(c). A matrix passed here directly must
+        be built for the columns the estimator actually sees, i.e. after the data_transform
+        (grid_roughness's R assumes StandardTotalVarianceScaler's scaling c / sqrt(column
+        weight)); it is not checked against the transform. Only the matrix that
+        fit_total_effect_lowrank builds with smoothness='grid' is checked (on the fitted X
+        transform), because the estimator itself sees neither the dataframe nor the transform.
     lengths : list of float or None
         Candidate length scales (in the unit that roughness fixes: km for grid_roughness's R)
         when length is None and roughness is given; 0 means no smoothing. None: DEFAULT_LENGTHS,
