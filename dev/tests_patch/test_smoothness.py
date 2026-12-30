@@ -11,7 +11,7 @@ from tigramite import data_processing as dp
 from tigramite.causal_effects import CausalEffects
 from gridded_dataframe import GriddedDataFrame, Grid
 import partial_out_lowrank as pol
-from partial_out_lowrank import PartialOutLowRank, fit_total_effect_lowrank, grid_roughness
+from partial_out_lowrank import PartialOutLowRank, fit_total_effect_lowrank, grid_roughness, grid_lengths
 ok = lambda c: "OK " if c else "FAIL"
 R_EARTH = 6371.0
 
@@ -244,3 +244,102 @@ try:
 except ValueError as ex:
     raised = 'not gridded' in str(ex)
 print(ok(raised), "C8 non-gridded X with 3 columns: grid_roughness raises ValueError")
+
+# ---- faster scoring, the paired length rule, and candidate lengths from the grid -----------
+def old_scores(Xa, Ya, w, alphas, ranks, n_splits=5):
+    # CV scores as the code before 30 Dec computed them (full SVD of the fitted values for each
+    # fold and alpha), with no adjustment set: written out here as the reference.
+    # Inputs: X and Y arrays, Y-column weights, candidate alphas and ranks, number of folds.
+    s_w = np.sqrt(w / w.mean())
+    RX, RY = Xa - Xa.mean(0), Ya - Ya.mean(0)
+    sc = np.zeros((len(alphas), len(ranks)))
+    for tr, te in pol._blocked_folds(len(Xa), n_splits):
+        path = pol._RidgePath(RX[tr], RY[tr]); P = path.project(RX[te])
+        target = (RY[te] - path.mY) * s_w
+        for i, a in enumerate(alphas):
+            _, _, Vt = np.linalg.svd(path.fitted_centred(a) * s_w, full_matrices=False)
+            pred_c = (path.predict_proj(P, a) - path.mY) * s_w
+            for j, k in enumerate(ranks):
+                Vk = Vt[:k]
+                sc[i, j] += np.mean((target - pred_c @ Vk.T @ Vk) ** 2) / n_splits
+    return sc
+
+# D1: the faster scoring gives the same CV scores and the same choice as the full SVDs, with
+# more or fewer years than columns and Y wider or narrower than X (ranks include full rank)
+for nn, nx_, ny_ in [(150, 60, 40), (120, 300, 8), (200, 10, 500)]:
+    Xa = rng.normal(size=(nn, nx_)); Ya = Xa[:, :3] @ rng.normal(size=(3, ny_)) + rng.normal(size=(nn, ny_))
+    wy = rng.uniform(0.5, 1.5, ny_)
+    e = PartialOutLowRank(n_x=nx_, y_weights=wy).fit(Xa, Ya)
+    ref = old_scores(Xa, Ya, wy, e.cv_alphas_, e.cv_ranks_)
+    rel = np.abs(e.cv_scores_ - ref).max() / np.abs(ref).max()
+    i, j = np.unravel_index(np.argmin(ref), ref.shape)
+    print(ok(rel < 1e-9 and e.alpha_ == e.cv_alphas_[i] and e.rank_ == e.cv_ranks_[j]),
+          f"D1 n={nn}, n_x={nx_}, n_y={ny_}: CV scores vs full SVDs, relative difference {rel:.1e}; same alpha and rank")
+
+# D2: with roughness, 'min' takes the lowest score; 'paired' a length at least as large;
+# cv_length_scores_ is each length's best score
+Xa, Ya = Xs, Y
+e_min = PartialOutLowRank(n_x=n_x, roughness=R, length_rule='min').fit(Xa, Ya)
+e_par = PartialOutLowRank(n_x=n_x, roughness=R).fit(Xa, Ya)
+h, i, j = np.unravel_index(np.argmin(e_min.cv_scores_), e_min.cv_scores_.shape)
+good = (e_min.length_ == e_min.cv_lengths_[h] and e_min.alpha_ == e_min.cv_alphas_[i] and e_min.rank_ == e_min.cv_ranks_[j]
+        and e_par.length_ >= e_min.length_ and np.allclose(e_par.cv_scores_, e_min.cv_scores_)
+        and np.allclose(e_par.cv_length_scores_, e_par.cv_scores_.min(axis=(1, 2))))
+print(ok(good), f"D2 'min' length {e_min.length_}, 'paired' length {e_par.length_}; scores per length "
+      f"{np.round(e_par.cv_length_scores_, 4)}, standard errors {np.round(e_par.cv_length_se_, 4)}")
+
+# D3: the rule itself on constructed per-sample losses: a shared difficulty per sample (large)
+# cancels in the paired differences; lengths 100 and 200 are worse by far less than the standard
+# error, length 400 by far more, so 'paired' takes 200 and 'min' takes 0
+nn = 400
+shared = rng.normal(size=nn) * 1.0
+Lc = np.array([shared + off + 0.2 * rng.normal(size=nn) for off in (0.0, 0.001, 0.002, 0.5)])
+k_p, sc_c, se_c = pol._choose_length([0.0, 100.0, 200.0, 400.0], Lc, 'paired', None)
+k_m, _, _ = pol._choose_length([0.0, 100.0, 200.0, 400.0], Lc, 'min', None)
+best = int(np.argmin(Lc.mean(1)))
+d = Lc[2] - Lc[best]
+bm = np.array([x.mean() for x in np.array_split(d, nn // 20)])
+se_hand = bm.std(ddof=1) / np.sqrt(nn // 20)
+print(ok(k_p == 2 and k_m == best and np.isclose(se_c[2], se_hand)),
+      f"D3 paired rule picks length {[0, 100, 200, 400][k_p]} (min picks {[0, 100, 200, 400][k_m]}); "
+      f"standard error {se_c[2]:.4f}, by hand {se_hand:.4f}")
+try:
+    pol._choose_length([0.0, 1.0], Lc[:2], 'paired', 300); raised = False
+except ValueError:
+    raised = True
+print(ok(raised), "D3 a batch size that leaves fewer than 2 batches raises ValueError")
+
+# D4: grid_lengths on the regional test grid, checked by hand: spacing from the valid links,
+# extent from the grid lines (40 degrees of latitude is the shorter side)
+LA, LO = LAT, LON
+dl = haversine(LA[1:, :], LO[1:, :], LA[:-1, :], LO[:-1, :]); kl = ~land[1:, :] & ~land[:-1, :]
+dm = haversine(LA[:, 1:], LO[:, 1:], LA[:, :-1], LO[:, :-1]); km = ~land[:, 1:] & ~land[:, :-1]
+low = np.median(np.concatenate([dl[kl], dm[km]])) / 4
+ext = min(np.median(dl.sum(axis=0)), np.median(dm.sum(axis=1)))
+high = ext / (2 * np.pi)
+expect = [0.0] + [low * 2.0 ** k for k in range(0, int(np.floor(np.log2(high / low))) + 1)]
+got = grid_lengths(gdf, 1)
+print(ok(np.allclose(got, expect)), f"D4 default lengths {np.round(got, 1)} km (by hand {np.round(expect, 1)}); "
+      f"extent {ext:.0f} km, quarter spacing {low:.1f} km")
+got_a = grid_lengths(gdf, 1, length_anchor=125)
+exp_a = [0.0] + [125 * 2.0 ** k for k in range(-3, 4) if low <= 125 * 2.0 ** k <= high]
+got_m = grid_lengths(gdf, 1, length_anchor=125, max_length=2000)
+print(ok(np.allclose(got_a, exp_a) and got_m[-1] == 2000.0),
+      f"D4 length_anchor=125: {got_a}; with max_length=2000: {got_m}")
+
+# D5: fit_total_effect_lowrank takes the candidates from grid_lengths, and refuses
+# length_anchor without smoothness='grid' or together with the estimator's lengths
+ce_g = make_ce(); fit_total_effect_lowrank(ce_g, gdf, data_transform=dt, smoothness='grid', length_anchor=125)
+mg = ce_g.model.fit_results['model']
+r1 = r2 = False
+try:
+    fit_total_effect_lowrank(make_ce(), gdf, data_transform=dt, length_anchor=125)
+except ValueError:
+    r1 = True
+try:
+    fit_total_effect_lowrank(make_ce(), gdf, data_transform=dt, smoothness='grid', length_anchor=125,
+                             estimator=PartialOutLowRank(lengths=[0, 250]))
+except ValueError:
+    r2 = True
+print(ok(np.allclose(mg.cv_lengths_, got_a) and r1 and r2),
+      f"D5 candidates {list(mg.cv_lengths_)} from grid_lengths, chosen {mg.length_}; misuse of length_anchor raises")

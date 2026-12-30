@@ -11,7 +11,9 @@ X columns read automatically from the array tigramite builds, and these choices:
     number of gridpoints is much larger than the number of years;
   * optionally, the effect weights of a gridded X are kept smooth in space by a roughness
     penalty on differences between neighboring gridpoints, with its length scale tuned by the
-    same blocked CV as alpha and rank (see fit_total_effect_lowrank, smoothness='grid').
+    same blocked CV as alpha and rank (see fit_total_effect_lowrank, smoothness='grid'); by
+    default the largest length whose CV score is not clearly worse than the best is chosen
+    (see "Choosing the length" below).
 
 Usage
 -----
@@ -22,6 +24,9 @@ Usage
     fit_total_effect_lowrank(ce, tdf, data_transform=dt,
                              estimator=PartialOutLowRank(rank=2))                 # rank fixed
     fit_total_effect_lowrank(ce, tdf, data_transform=dt, smoothness='grid')       # smooth weights
+    fit_total_effect_lowrank(ce, tdf, data_transform=dt, smoothness='grid',
+                             length_anchor=125)                                   # same candidate
+                                                                                  # lengths on any grid
     effect = ce.predict_total_effect(intervention_data=I, transform_interventions_and_prediction=True)
 
     est = ce.model.fit_results['model']     # the fitted estimator
@@ -60,6 +65,29 @@ Rue and Lindstrom 2011 (doi:10.1111/j.1467-9868.2011.00777.x): p = 1 and p = 2 a
 precision matrices for SPDE order 1 and 2 with kappa = 1 / length (Matern smoothness 0 and 1 in
 two dimensions). It is fitted as ordinary ridge on X @ Q diag(f), with R = Q diag(lam) Q' and
 f = (1 + length^2 lam)^(-p/2), so length = 0 is exactly the fit without smoothing.
+
+Choosing the length
+-------------------
+The CV score measures how well Y is predicted for the observed variability of X, and it barely
+depends on structure of the weights at scales where X varies little, so several lengths often
+score almost the same. With length_rule='paired' (the default) the largest length is taken
+whose score is within one standard error of the best score, where the standard error is that of
+the paired difference between the two lengths' per-sample CV losses (the difference-based form
+of the modified one-standard-error rule: Yates et al. 2023, doi:10.1002/ecm.1557, eq. 9; rule
+introduced by Yates, Richards and Brook 2021, doi:10.1002/ecy.3475; the original rule, Breiman
+et al. 1984, uses the standard error of the best score alone, which ignores that all lengths are
+scored on the same samples, and tends to choose too much regularization). The samples are in time order and
+neighboring ones are correlated, so the standard error is computed from the means of consecutive
+batches of samples (batch means; se_batch_size, default round(sqrt(n))). Alpha and rank are then
+the best ones at the chosen length. length_rule='min' takes the minimum CV score.
+
+The candidate lengths that fit_total_effect_lowrank uses with smoothness='grid' are derived from
+the grid (grid_lengths): 0, then a ladder that doubles at each step, from a quarter of the
+median spacing of neighboring gridpoints (shorter lengths have little effect) up to the
+region's shorter extent divided by 2 pi (the penalty damps a pattern of wavelength L by
+(1 + (2 pi length / L)^2)^p, so at that length a full oscillation across the region is damped
+by 2^p). length_anchor puts the ladder through a given value, so that grids of different
+resolution share their candidate values; max_length replaces the upper end.
 """
 
 import warnings
@@ -69,10 +97,12 @@ from sklearn.base import BaseEstimator, RegressorMixin
 from sklearn.model_selection import KFold
 
 __all__ = ["PartialOutLowRank", "fit_total_effect_lowrank", "effect_to_cubes", "pooled_alpha_rank",
-           "grid_roughness"]
+           "grid_roughness", "grid_lengths"]
 
 DEFAULT_ALPHAS = np.logspace(-3, 5, 33)
-DEFAULT_LENGTHS = [0.0, 125.0, 250.0, 500.0, 1000.0, 2000.0]   # km, for grid_roughness's R
+DEFAULT_LENGTHS = [0.0, 125.0, 250.0, 500.0, 1000.0, 2000.0]   # km; used when a roughness matrix
+                                                               # is given without a grid (meaningful
+                                                               # only for an R in 1/km^2, see roughness)
 EARTH_RADIUS_KM = 6371.0
 
 
@@ -173,6 +203,78 @@ def _tune_alpha_per_block(A, Y, blocks, alphas, mode, n_splits, col_weights):
     return [alphas[np.argmin(err[:, b].mean(axis=1))] for b in blocks]
 
 
+def _rank_losses(path, P, target, s_w, alphas, ranks):
+    """Per-sample CV losses of the reduced-rank ridge on held-out rows, for every candidate
+    alpha and rank: the squared error of each row, averaged over the (weighted) Y columns.
+    Equal to projecting the ridge predictions onto the leading right singular vectors of the
+    weighted fitted values, but those vectors come from the small (r, r) Gram matrix of the
+    ridge path, and the largest rank (all directions with a nonzero singular value, i.e.
+    plain ridge) needs no projection.
+
+    Inputs:
+        path: _RidgePath of the training rows (predictors, targets).
+        P: held-out predictor rows projected by path.project (n_te, r).
+        target: held-out targets, centered by path.mY and multiplied by s_w (n_te, n_y).
+        s_w: square roots of the normalized Y-column weights (n_y,).
+        alphas, ranks: candidate effect-step alphas and ranks.
+    Returns an array (len(alphas), len(ranks), n_te)."""
+    UtYw = path.UtY * s_w                                       # (r, n_y)
+    K = UtYw @ UtYw.T                                           # (r, r) Gram matrix of the rows
+    n_y = UtYw.shape[1]
+    tt = (target ** 2).sum(axis=1)                              # squared size of each held-out row
+    s2 = path.s ** 2
+    out = np.empty((len(alphas), len(ranks), target.shape[0]))
+    for i, a in enumerate(alphas):
+        g = s2 / (s2 + a)                                       # fitted values = U diag(g) UtYw
+        ev, u = np.linalg.eigh(g[:, None] * K * g[None, :])
+        ev, u = ev[::-1], u[:, ::-1]                            # largest first
+        m = int(np.sum(ev > ev[0] * 1e-12)) if ev.size and ev[0] > 0 else 0   # nonzero directions
+        pred_c = (path.predict_proj(P, a) - path.mY) * s_w      # weighted, centered predictions
+        full = ((target - pred_c) ** 2).sum(axis=1)             # loss at rank >= m: plain ridge
+        part = [k for k in ranks if k < m]
+        if part:
+            kk = max(part)
+            V = (u[:, :kk].T * g) @ UtYw / np.sqrt(ev[:kk])[:, None]   # leading right singular vectors
+            Ap, Tp = pred_c @ V.T, target @ V.T                 # coordinates along them
+            cum = np.cumsum(Ap ** 2 - 2 * Ap * Tp, axis=1)      # |t - proj_k(p)|^2 - |t|^2 for k = 1..kk
+        for j, k in enumerate(ranks):
+            out[i, j] = tt + cum[:, k - 1] if k < m else full
+    return out / n_y
+
+
+def _choose_length(lengths, losses_best, rule, batch_size):
+    """The chosen length (see "Choosing the length" in the module docstring).
+
+    Inputs:
+        lengths: the candidate lengths (L,), or [None] without roughness.
+        losses_best: per-sample CV losses of each length at its best alpha and rank (L, n),
+            in time order, scaled so that their mean is the length's CV score.
+        rule: 'paired' (largest length within one standard error of the paired difference
+            from the best) or 'min' (lowest score).
+        batch_size: consecutive samples per batch for the standard error; None:
+            round(sqrt(n)).
+    Returns (index of the chosen length, each length's score (L,), standard error of each
+    length's difference from the best (L,))."""
+    scores = losses_best.mean(axis=1)
+    best = int(np.argmin(scores))
+    L, n = losses_best.shape
+    se = np.zeros(L)
+    if L == 1:
+        return best, scores, se
+    b = int(round(np.sqrt(n))) if batch_size is None else int(batch_size)
+    n_batches = n // b if b >= 1 else 0
+    if n_batches < 2:
+        raise ValueError(f"se_batch_size={batch_size} leaves fewer than 2 batches of {n} samples")
+    for h in range(L):
+        d = losses_best[h] - losses_best[best]                  # paired differences, per sample
+        means = np.array([x.mean() for x in np.array_split(d, n_batches)])
+        se[h] = means.std(ddof=1) / np.sqrt(n_batches)
+    if rule == "min":
+        return best, scores, se
+    ok = np.flatnonzero(scores - scores[best] <= se)            # not clearly worse than the best
+    return int(ok[np.argmax(np.asarray(lengths, float)[ok])]), scores, se
+
+
 # --------------------------------------------------------------------------------------------
 # estimator
 # --------------------------------------------------------------------------------------------
@@ -214,16 +316,30 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         Roughness penalty R of the effect weights, in the units of the X columns the estimator
         sees (see the module docstring). Leave None and use fit_total_effect_lowrank with
         smoothness='grid', which builds it with grid_roughness. None: no smoothing (plain
-        ridge, as before).
+        ridge, as before). The penalty adds length^2 R to the identity, so R is in units of
+        1 / length^2 and fixes the unit of the lengths: grid_roughness's R is in 1/km^2
+        (lengths in km); a graph Laplacian with unit edge weights gives lengths in grid steps;
+        multiplying R by c divides every length by sqrt(c).
     lengths : list of float or None
-        Candidate length scales (km for grid_roughness's R) when length is None and roughness
-        is given; 0 means no smoothing. None: DEFAULT_LENGTHS.
+        Candidate length scales (in the unit that roughness fixes: km for grid_roughness's R)
+        when length is None and roughness is given; 0 means no smoothing. None: DEFAULT_LENGTHS,
+        which are km and therefore suit only an R in 1/km^2 like grid_roughness's; for another
+        R, pass lengths in its unit (fit_total_effect_lowrank with smoothness='grid' sets them
+        from the grid with grid_lengths instead).
     length : float or None
         None: chosen by blocked CV from `lengths`. float: fixed (e.g. the length_ of an earlier
         fit, to bootstrap with fixed hyperparameters).
     smoothness_order : {1, 2}
         p in the penalty b' (I + length^2 R)^p b: 1 penalizes squared gradients; 2 is the
         second-order (Matern smoothness 1) version, which penalizes roughness more strongly.
+    length_rule : {'paired', 'min'}
+        How the length is chosen from `lengths` (see "Choosing the length" in the module
+        docstring). 'paired': the largest length whose CV score is within one standard error
+        of the best, the standard error being that of the paired per-sample differences.
+        'min': the length with the lowest CV score.
+    se_batch_size : int or None
+        Number of consecutive samples averaged together for that standard error (batch
+        means). None: round(sqrt(n_samples)).
 
     Fitted attributes
     -----------------
@@ -243,6 +359,10 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
                      cv_scores_ (used by pooled_alpha_rank).
     cv_lengths_    : the candidate lengths that label the first axis of cv_scores_ (None
                      without roughness).
+    cv_length_scores_ : (len(lengths),) each length's best CV score (over alpha and rank);
+                     None without roughness or without tuning.
+    cv_length_se_  : (len(lengths),) standard error of each length's score difference from
+                     the best length (0 for the best); None as cv_length_scores_.
     nuisance_alpha_y_, nuisance_alpha_x_ : alphas of E[Y|W] and E[X|W] (None if W is empty).
     """
 
@@ -251,7 +371,7 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
     def __init__(self, n_x=None, rank=None, ranks=None, alpha=None, alphas=None,
                  nuisance_alphas=None, nuisance_alpha_y=None, nuisance_alpha_x=None,
                  nuisance_cv="blocked", n_splits=5, y_weights=None, roughness=None, lengths=None,
-                 length=None, smoothness_order=2):
+                 length=None, smoothness_order=2, length_rule="paired", se_batch_size=None):
         """Inputs: as described under Parameters in the class docstring."""
         self.n_x = n_x
         self.rank = rank
@@ -268,6 +388,8 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
         self.lengths = lengths
         self.length = length
         self.smoothness_order = smoothness_order
+        self.length_rule = length_rule
+        self.se_batch_size = se_batch_size
 
     # ---- fitting ---------------------------------------------------------------------------
 
@@ -422,25 +544,31 @@ class PartialOutLowRank(BaseEstimator, RegressorMixin):
             return RX if l is None else RXq * self._length_factors(lam, l)
 
         # ---- tune (length, alpha, rank) of the effect step by blocked CV on the residuals ---
-        self.cv_scores_ = None
+        if self.length_rule not in ("paired", "min"):
+            raise ValueError(f"length_rule must be 'paired' or 'min', not {self.length_rule!r}")
+        self.cv_scores_ = self.cv_length_scores_ = self.cv_length_se_ = None
         self.cv_alphas_, self.cv_ranks_ = np.array(alphas), np.array(ranks)
         self.cv_lengths_ = None if Q is None else np.array(lengths)
         if len(alphas) > 1 or len(ranks) > 1 or len(lengths) > 1:
             scores = np.zeros((len(lengths), len(alphas), len(ranks)))
+            losses = np.zeros((len(lengths), len(alphas), len(ranks), n))   # per-sample CV losses
             for tr, te in _blocked_folds(n, self.n_splits):
                 for h, l in enumerate(lengths):
                     A = design(l)
                     path = _RidgePath(A[tr], RY[tr])
                     P = path.project(A[te])
-                    for i, a in enumerate(alphas):
-                        _, _, Vt = np.linalg.svd(path.fitted_centred(a) * s_w, full_matrices=False)
-                        pred_c = (path.predict_proj(P, a) - path.mY) * s_w      # weighted, centred
-                        target = (RY[te] - path.mY) * s_w
-                        for j, k in enumerate(ranks):
-                            Vk = Vt[:k]
-                            scores[h, i, j] += np.mean((target - pred_c @ Vk.T @ Vk) ** 2) / self.n_splits
+                    target = (RY[te] - path.mY) * s_w                       # weighted, centered
+                    lt = _rank_losses(path, P, target, s_w, alphas, ranks)  # (alphas, ranks, n_te)
+                    scores[h] += lt.mean(axis=2) / self.n_splits
+                    losses[h][..., te] = lt * (n / (self.n_splits * len(te)))   # mean over samples = score
             self.cv_scores_ = scores if Q is not None else scores[0]
-            h, i, j = np.unravel_index(np.argmin(scores), scores.shape)
+            best_ij = [np.unravel_index(np.argmin(scores[h]), scores[h].shape) for h in range(len(lengths))]
+            losses_best = np.array([losses[h, i, j] for h, (i, j) in enumerate(best_ij)])
+            h, length_scores, length_se = _choose_length(lengths, losses_best, self.length_rule,
+                                                         self.se_batch_size)
+            if Q is not None:
+                self.cv_length_scores_, self.cv_length_se_ = length_scores, length_se
+            i, j = best_ij[h]
             self.length_, self.alpha_, self.rank_ = lengths[h], alphas[i], ranks[j]
         else:
             self.length_, self.alpha_, self.rank_ = lengths[0], alphas[0], ranks[0]
@@ -516,6 +644,50 @@ def _count_leading_columns(ce):
     return ce.model.get_transformed_length('X' if ce.model.X_as_predictor else 'S')
 
 
+def _great_circle_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance (km) on a sphere of radius EARTH_RADIUS_KM (haversine formula).
+
+    Inputs: latitudes and longitudes of the two points, in degrees (arrays of the same shape)."""
+    la1, lo1, la2, lo2 = (np.deg2rad(x) for x in (lat1, lon1, lat2, lon2))
+    hav = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(hav, 0, 1)))
+
+
+def _wrap_axis(grid):
+    """The index axis (0 or 1) along which a rectilinear grid's longitude goes once around the
+    globe, so that its first and last gridpoints are neighbors; None otherwise.
+
+    Input:
+        grid: a 2-D Grid (rectilinear or rotated)."""
+    if grid.kind != "rectilinear":
+        return None
+    LAT, LON = grid.lat.reshape(grid.shape), np.mod(grid.lon.reshape(grid.shape), 360.0)
+    for ax in (0, 1):
+        other = 1 - ax
+        if np.allclose(np.diff(LAT, axis=ax), 0) and grid.shape[ax] > 2:   # longitude varies along ax
+            lon1 = np.sort(np.unique(np.round(np.take(LON, 0, axis=other), 6)))
+            step = np.median(np.diff(lon1))
+            if abs(lon1.size * step - 360.0) < 0.5 * step:
+                return ax
+    return None
+
+
+def _grid_2d(dataframe, var, purpose):
+    """The Grid of a gridded variable, checked to be a 2-D rectilinear or rotated-pole grid.
+
+    Inputs:
+        dataframe: a GriddedDataFrame.
+        var: the variable's index in the dataframe.
+        purpose: the calling function's name, for the error message."""
+    grid = dataframe.grids[var]
+    if grid.kind not in ("rectilinear", "rotated") or len(grid.shape) != 2:
+        # TODO (general): curvilinear (e.g. tripolar) and unstructured grids need their own
+        # neighbor rules (fold, wrap, shared cell corners)
+        raise NotImplementedError(f"{purpose} handles rectilinear and rotated-pole 2-D grids, "
+                                  f"not kind={grid.kind!r} with shape {grid.shape}")
+    return grid
+
+
 def grid_roughness(dataframe, var):
     """Roughness matrix R (sparse, n_cols x n_cols) of a gridded variable's columns, for
     PartialOutLowRank's roughness: b' R b = sum over pairs of neighboring gridpoints of
@@ -547,30 +719,19 @@ def grid_roughness(dataframe, var):
             return sparse.csr_matrix((1, 1))
         raise ValueError(f"variable {var!r} is not gridded and has {n} columns, so its neighbors are "
                          "unknown; pass PartialOutLowRank(roughness=...) instead")
-    grid = dataframe.grids[v]
-    if grid.kind == "point":                                    # a single gridpoint: no neighbors
+    if dataframe.grids[v].kind == "point":                      # a single gridpoint: no neighbors
         return sparse.csr_matrix((n, n))
-    if grid.kind not in ("rectilinear", "rotated") or len(grid.shape) != 2:
-        # TODO (general): curvilinear (e.g. tripolar) and unstructured grids need their own
-        # neighbor rules (fold, wrap, shared cell corners)
-        raise NotImplementedError(f"grid_roughness handles rectilinear and rotated-pole 2-D grids, "
-                                  f"not kind={grid.kind!r} with shape {grid.shape}")
+    grid = _grid_2d(dataframe, v, "grid_roughness")
     n_full = grid.n_full
     col = np.full(n_full, -1)                                   # column of each gridpoint (-1: dropped)
     col[grid.kept] = np.arange(int(grid.kept.sum()))
     col[grid.valid] = col[grid.source[grid.valid]]              # copies count as their column
     idx = np.arange(n_full).reshape(grid.shape)
     pairs = [(idx[1:, :].ravel(), idx[:-1, :].ravel()), (idx[:, 1:].ravel(), idx[:, :-1].ravel())]
-    if grid.kind == "rectilinear":                              # wrap a global longitude axis
-        LAT, LON = grid.lat.reshape(grid.shape), np.mod(grid.lon.reshape(grid.shape), 360.0)
-        for ax in (0, 1):
-            other = 1 - ax
-            if np.allclose(np.diff(LAT, axis=ax), 0) and grid.shape[ax] > 2:   # longitude varies along ax
-                lon1 = np.sort(np.unique(np.round(np.take(LON, 0, axis=other), 6)))
-                step = np.median(np.diff(lon1))
-                if abs(lon1.size * step - 360.0) < 0.5 * step:
-                    first, last = np.take(idx, 0, axis=ax).ravel(), np.take(idx, -1, axis=ax).ravel()
-                    pairs.append((first, last))
+    ax = _wrap_axis(grid)
+    if ax is not None:                                          # wrap a global longitude axis
+        first, last = np.take(idx, 0, axis=ax).ravel(), np.take(idx, -1, axis=ax).ravel()
+        pairs.append((first, last))
     a = np.concatenate([p[0] for p in pairs])
     b = np.concatenate([p[1] for p in pairs])
     ca, cb = col[a], col[b]
@@ -579,9 +740,7 @@ def grid_roughness(dataframe, var):
     lo_, hi_ = np.minimum(ca, cb), np.maximum(ca, cb)           # one edge per pair of columns
     _, first = np.unique(lo_ * (col.max() + 1) + hi_, return_index=True)
     a, b, ca, cb = a[first], b[first], ca[first], cb[first]
-    la1, lo1, la2, lo2 = (np.deg2rad(v) for v in (grid.lat[a], grid.lon[a], grid.lat[b], grid.lon[b]))
-    hav = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
-    d = 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(hav, 0, 1)))   # great-circle distance (km)
+    d = _great_circle_km(grid.lat[a], grid.lon[a], grid.lat[b], grid.lon[b])   # km
     if np.any(d <= 0):
         raise ValueError("two neighboring gridpoints have the same position")
     w = np.asarray(dataframe.column_weights(var), float)
@@ -593,6 +752,60 @@ def grid_roughness(dataframe, var):
                           shape=(n, n)).tocsr()                 # graph Laplacian, in density units
     s = sparse.diags(1.0 / np.sqrt(w))
     return (s @ G @ s).tocsr()                                  # in units of the scaled columns
+
+
+def grid_lengths(dataframe, var, length_anchor=None, max_length=None):
+    """Candidate length scales (km) for a gridded variable's roughness penalty: 0, then a
+    ladder that doubles at each step, from a quarter of the median distance between
+    neighboring gridpoints (shorter lengths have little effect on the grid) up to the
+    region's shorter extent divided by 2 pi (see "Choosing the length" in the module
+    docstring).
+
+    Inputs:
+        dataframe: a GriddedDataFrame.
+        var: the variable, by index or by name; a 2-D rectilinear or rotated-pole grid.
+        length_anchor: a value the ladder passes through (km), so that grids of different
+            resolution share their candidate values (e.g. 125: ..., 31.25, 62.5, 125, 250,
+            ...). None: the lower end itself.
+        max_length: the upper end (km). None: the region's shorter extent / (2 pi), the
+            extent along each grid index being the median length of the grid lines (masked
+            gridpoints included, so it is the extent of the region, not of the valid cells).
+    Returns a list of floats starting with 0."""
+    v = dataframe._var_index(var)
+    if v not in dataframe.grids.keys() or dataframe.grids[v].kind == "point":
+        raise ValueError(f"variable {var!r} has no neighboring gridpoints, so it has no length scales")
+    grid = _grid_2d(dataframe, v, "grid_lengths")
+    LAT, LON = grid.lat.reshape(grid.shape), grid.lon.reshape(grid.shape)
+    kept = np.asarray(grid.kept, bool).reshape(grid.shape)
+    steps, extents = [], []
+    for ax in (0, 1):
+        a = [slice(None), slice(None)]; a[ax] = slice(1, None)
+        b = [slice(None), slice(None)]; b[ax] = slice(None, -1)
+        a, b = tuple(a), tuple(b)
+        d = _great_circle_km(LAT[a], LON[a], LAT[b], LON[b])   # neighbor distances along ax
+        line = d.sum(axis=ax)                                   # length of each grid line along ax
+        if _wrap_axis(grid) == ax:                              # around the globe: add the closing step
+            first, last = np.take(np.arange(grid.n_full).reshape(grid.shape), 0, axis=ax), \
+                          np.take(np.arange(grid.n_full).reshape(grid.shape), -1, axis=ax)
+            line = line + _great_circle_km(grid.lat[first], grid.lon[first], grid.lat[last], grid.lon[last])
+        extents.append(np.median(line))
+        both = kept[a] & kept[b]                                # links between valid gridpoints
+        steps.append(d[both & (d > 0)])
+    steps = np.concatenate(steps)
+    if steps.size == 0:
+        raise ValueError(f"variable {var!r} has no neighboring valid gridpoints")
+    low = np.median(steps) / 4.0
+    high = min(extents) / (2 * np.pi) if max_length is None else float(max_length)
+    anchor = low if length_anchor is None else float(length_anchor)
+    if anchor <= 0 or high <= 0:
+        raise ValueError("length_anchor and max_length must be positive")
+    k0 = int(np.ceil(np.log2(low / anchor) - 1e-9))
+    k1 = int(np.floor(np.log2(high / anchor) + 1e-9))
+    ladder = [anchor * 2.0 ** k for k in range(k0, k1 + 1)]
+    if not ladder:
+        warnings.warn(f"no candidate length between {low:.3g} km (a quarter of the grid spacing) and "
+                      f"{high:.3g} km: the fit will not be smoothed")
+    return [0.0] + ladder
 
 
 def _check_scaled_by_weight(ce, dataframe):
@@ -617,7 +830,8 @@ def _check_scaled_by_weight(ce, dataframe):
                          "scales them otherwise, so the roughness penalty would not match the ridge term")
 
 
-def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None, smoothness=None, **kwargs):
+def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None, smoothness=None,
+                             length_anchor=None, max_length=None, **kwargs):
     """ce.fit_total_effect(...) with a PartialOutLowRank estimator whose n_x is read from the
     predictor array tigramite actually builds (after data_transform, including per-vector
     transforms that change the number of columns). tigramite orders the predictors
@@ -636,18 +850,23 @@ def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None,
         smoothness: None (default): the estimator's roughness as it is (None: no smoothing).
             'grid': keep the effect weights smooth in space, with the roughness matrix built
             from the X variable's grid by grid_roughness and the length scale (km) tuned by CV
-            from the estimator's lengths (default DEFAULT_LENGTHS); needs one gridded X variable
+            from the estimator's lengths (default: grid_lengths); needs one gridded X variable
             on a GriddedDataFrame, a causal path from X to Y, and a data_transform that scales
             X as StandardTotalVarianceScaler does (checked on the fitted transform, unless every
             candidate length is 0). An X variable without neighboring gridpoints (e.g. an index
             at a single point) has a zero roughness matrix, so every length gives the same fit:
             it is fitted without smoothing (length_ None), with a warning.
+        length_anchor, max_length: with smoothness='grid' and neither lengths nor length set
+            on the estimator, passed to grid_lengths to build the candidate lengths (km).
+            None: grid_lengths's defaults.
         **kwargs: further arguments of fit_total_effect (adjustment_set, mask_type, ...).
     Returns ce."""
     est = PartialOutLowRank() if estimator is None else deepcopy(estimator)
     ce.fit_total_effect(dataframe=dataframe, estimator=_ColumnProbe(), data_transform=data_transform, **kwargs)
     n_x = _count_leading_columns(ce)
     est.set_params(n_x=n_x)
+    if smoothness != "grid" and (length_anchor is not None or max_length is not None):
+        raise ValueError("length_anchor and max_length need smoothness='grid'")
     if smoothness == "grid":
         if not ce.model.X_as_predictor:
             raise ValueError("smoothness='grid' needs a causal path from X to Y (X is not a predictor here)")
@@ -662,6 +881,11 @@ def fit_total_effect_lowrank(ce, dataframe, estimator=None, data_transform=None,
                           "so smoothing has no effect; fitting without it (length_ is None)")
             est.set_params(roughness=None, lengths=None, length=None)
         else:
+            if est.lengths is None and est.length is None:     # candidates from the grid
+                est.set_params(lengths=grid_lengths(dataframe, ce.listX[0][0], length_anchor, max_length))
+            elif length_anchor is not None or max_length is not None:
+                raise ValueError("length_anchor and max_length build the candidate lengths; they "
+                                 "cannot be combined with the estimator's lengths or length")
             if est.length is not None:
                 candidates = [est.length]
             else:
